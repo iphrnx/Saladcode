@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useMemo } from 'react'
+import { useState, useMemo, useRef } from 'react'
 import {
   Dialog,
   DialogContent,
@@ -42,7 +42,27 @@ export interface AddItemsModalProps {
   onSuccess: (updatedOrder: Order) => void
 }
 
-export function AddItemsModal({
+type PendingAddItems = { cart: CartItem[]; body: string }
+
+export function AddItemsModal(props: AddItemsModalProps) {
+  const [pending, setPending] = useState<Record<string, PendingAddItems>>({})
+  if (!props.order) return null
+  const scope = `${props.tenantId}:${props.order.id}`
+  return <AddItemsDialog
+    key={scope}
+    {...props}
+    order={props.order}
+    pendingAttempt={pending[scope]}
+    setPendingAttempt={(attempt) => setPending((prev) => {
+      const next = { ...prev }
+      if (attempt) next[scope] = attempt
+      else delete next[scope]
+      return next
+    })}
+  />
+}
+
+function AddItemsDialog({
   open,
   onOpenChange,
   order,
@@ -51,11 +71,18 @@ export function AddItemsModal({
   categories,
   tenantId,
   onSuccess,
-}: AddItemsModalProps) {
+  pendingAttempt,
+  setPendingAttempt,
+}: Omit<AddItemsModalProps, 'order'> & {
+  order: Order
+  pendingAttempt?: PendingAddItems
+  setPendingAttempt: (attempt: PendingAddItems | null) => void
+}) {
   const [search, setSearch] = useState('')
   const [activeCategory, setActiveCategory] = useState<string>('all')
-  const [cart, setCart] = useState<CartItem[]>([])
+  const [cart, setCart] = useState<CartItem[]>(() => pendingAttempt?.cart ?? [])
   const [submitting, setSubmitting] = useState(false)
+  const submittingRef = useRef(false)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
 
   // Filter available menu items
@@ -189,27 +216,32 @@ export function AddItemsModal({
   }, [cart])
 
   const handleConfirm = async () => {
-    if (!order) return
+    if (submittingRef.current) return
     if (cart.length === 0) {
       toast.error('Please select at least one item to add')
       return
     }
 
+    submittingRef.current = true
     setSubmitting(true)
     setErrorMsg(null)
 
-    const idempotencyKey = crypto.randomUUID()
-    const payload = {
-      items: cart.map((c) => ({
-        menuItemId: c.menuItemId,
-        portion: c.portion || null,
-        portionId: c.portionId || null,
-        quantity: c.quantity,
-        notes: c.notes?.trim() || null,
-      })),
-      idempotencyKey,
+    const attempt = pendingAttempt ?? {
+      cart,
+      body: JSON.stringify({
+        items: cart.map((c) => ({
+          menuItemId: c.menuItemId,
+          portion: c.portion || null,
+          portionId: c.portionId || null,
+          quantity: c.quantity,
+          notes: c.notes?.trim() || null,
+        })),
+        idempotencyKey: crypto.randomUUID(),
+      }),
     }
 
+    let uncertain = true
+    let updatedOrder: Order
     try {
       const res = await edgeFetch(`/api/orders/${order.id}/items`, {
         method: 'POST',
@@ -217,10 +249,13 @@ export function AddItemsModal({
           'content-type': 'application/json',
           'x-tenant-id': tenantId,
         },
-        body: JSON.stringify(payload),
+        body: attempt.body,
       })
 
       if (!res.ok) {
+        // An explicit rejection cannot commit this request, but it does not
+        // prove that an earlier attempt with a lost response did not commit.
+        uncertain = Boolean(pendingAttempt) || res.status >= 500 || res.status === 408
         let errText = 'Failed to add items to order'
         try {
           const errData = await res.json()
@@ -229,21 +264,24 @@ export function AddItemsModal({
         throw new Error(errText)
       }
 
-      const updatedOrder = (await res.json()) as Order
-      toast.success(`Items added to Order #${order.orderNumber}`)
-      setCart([])
-      onSuccess(updatedOrder)
-      onOpenChange(false)
-    } catch (err: any) {
-      const msg = err.message || 'Failed to add items'
+      updatedOrder = (await res.json()) as Order
+      if (updatedOrder?.id !== order.id) throw new Error('Unexpected order response')
+    } catch (err) {
+      if (uncertain) setPendingAttempt(attempt)
+      const msg = err instanceof Error ? err.message : 'Failed to add items'
       setErrorMsg(msg)
       toast.error(msg)
+      return
     } finally {
+      submittingRef.current = false
       setSubmitting(false)
     }
+    setPendingAttempt(null)
+    setCart([])
+    toast.success(`Items added to Order #${order.orderNumber}`)
+    onSuccess(updatedOrder)
+    onOpenChange(false)
   }
-
-  if (!order) return null
 
   const orderTypeLabel = order.orderType === 'TAKEAWAY' ? 'Takeaway' : 'Delivery'
   const customerInfo = order.customerName || order.customerPhone || 'Walk-in'
@@ -278,10 +316,12 @@ export function AddItemsModal({
         </div>
 
         {/* Error notification banner */}
-        {errorMsg && (
+        {(errorMsg || pendingAttempt) && (
           <div className="flex items-center gap-2 border-b border-destructive/20 bg-destructive/10 px-4 py-2.5 text-xs text-destructive sm:px-6">
             <AlertCircle className="size-4 shrink-0" />
-            <span className="flex-1 font-medium">{errorMsg}</span>
+            <span className="flex-1 font-medium">
+              {errorMsg}{pendingAttempt && ' The addition isn’t confirmed. Confirm again to retry the same items without duplicating them.'}
+            </span>
             <button
               onClick={() => setErrorMsg(null)}
               className="text-xs font-semibold underline hover:opacity-80"
@@ -294,7 +334,7 @@ export function AddItemsModal({
         {/* Main Content Area: Split 2-columns on desktop, stacked on mobile */}
         <div className="grid min-h-0 flex-1 grid-cols-1 overflow-hidden md:grid-cols-[1fr_360px] lg:grid-cols-[1fr_400px]">
           {/* Menu Selection Column */}
-          <div className="flex min-h-0 flex-col border-r border-border/60">
+          <div inert={submitting || Boolean(pendingAttempt)} className="flex min-h-0 flex-col border-r border-border/60">
             {/* Search and Category Filter Toolbar */}
             <div className="space-y-2.5 border-b border-border/60 bg-muted/20 p-3 sm:p-4">
               <div className="relative">
@@ -380,7 +420,7 @@ export function AddItemsModal({
             </div>
 
             {/* Cart Lines Scrollable List */}
-            <div className="min-h-0 flex-1 overflow-y-auto p-3 sm:p-4 scrollbar-thin">
+            <div inert={submitting || Boolean(pendingAttempt)} className="min-h-0 flex-1 overflow-y-auto p-3 sm:p-4 scrollbar-thin">
               {cart.length === 0 ? (
                 <div className="flex h-48 flex-col items-center justify-center text-center text-muted-foreground">
                   <ShoppingBag className="size-8 stroke-1 text-muted-foreground/50" />

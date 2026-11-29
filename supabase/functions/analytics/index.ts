@@ -106,10 +106,15 @@ serve(async (req: Request) => {
 
   const url = new URL(req.url);
   const todayStr = zonedDateStr(new Date(), timeZone);
-  const daysParam = Math.min(Math.max(parseInt(url.searchParams.get("days") || "7"), 1), 366);
   let fromStr = url.searchParams.get("from") ?? "";
   let toStr = url.searchParams.get("to") ?? "";
   if (!fromStr || !toStr) {
+    const rawDays = url.searchParams.get("days") || "7";
+    const days = Number(rawDays);
+    if (!/^\d+$/.test(rawDays) || !Number.isSafeInteger(days)) {
+      return json(req, { error: "Select a valid date range of up to 366 days" }, 400);
+    }
+    const daysParam = Math.min(Math.max(days, 1), 366);
     const to = new Date(`${todayStr}T00:00:00Z`);
     const from = new Date(to.getTime() - (daysParam - 1) * DAY_MS);
     fromStr = from.toISOString().slice(0, 10);

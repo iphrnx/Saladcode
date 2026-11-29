@@ -122,7 +122,7 @@ try {
 
   // ---- a table and an active diner session ---------------------------------
   const { data: table, error: tableError } = await admin
-    .from("tables").insert({ tenant_id: tenant.id, name: "T1", seats: 4 }).select().single();
+    .from("tables").insert({ tenant_id: tenant.id, name: "T1", seats: 4, qr_token: crypto.randomUUID() }).select().single();
   if (tableError) throw new Error(`table: ${tableError.message}`);
   tableId = table.id;
 

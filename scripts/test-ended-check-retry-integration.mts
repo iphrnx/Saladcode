@@ -56,7 +56,7 @@ runInNewContext(bundle.outputFiles[0].text, {
   URL, Request, Response, Headers, console,
   Deno: { serve: (handler: typeof route) => { route = handler }, env: { get: () => undefined } },
   fixture: { db, guard: (opts: { permission: string }) => {
-    assert.equal(opts.permission, 'payments.collect')
+    assert.ok(['payments.collect', 'orders.view'].includes(opts.permission))
     return permitted ? { ok: true, session: { tenantId: actorTenant } } : { ok: false, response: Response.json({}, { status: 403 }) }
   } },
 })
@@ -121,6 +121,15 @@ for (const method of ['CASH', 'UPI', 'CARD'] as const) {
     assert.deepEqual(siblingAfter, siblingBefore)
     console.log(`PASS ${method}: ${fault}, same key, original invoice, one ledger row, sibling unchanged`)
 
+    // Reopening the bill after losing all in-memory attempt state is read-only.
+    const reopened = await call(`/api/bill/check?checkId=${check}&sessionId=${session}`, { method: 'GET' })
+    assert.equal(reopened.status, 200, await reopened.clone().text())
+    const reloaded = await reopened.json()
+    assert.equal(reloaded.status, 'PAID')
+    assert.equal(reloaded.invoiceNumber, receipt.invoiceNumber)
+    assert.equal(reloaded.totals.outstanding, 0)
+    assert.deepEqual(snapshot(check), saved)
+
     const post = (body: object) => call(method === 'CASH' ? '/api/bill/settle-cash' : '/api/bill/payment', { method: 'POST', body: JSON.stringify(body) })
     assert.equal((await post({ ...attempt, idempotencyKey: randomUUID() })).status, 409)
     assert.equal((await post({ ...attempt, checkId: sibling.check })).status, 409)
@@ -132,6 +141,31 @@ for (const method of ['CASH', 'UPI', 'CARD'] as const) {
     assert.equal((await post(attempt)).status, 409)
     actorTenant = tenant
     assert.deepEqual(snapshot(check), saved)
+  }
+
+  for (const sameKey of [true, false]) {
+    const { session, check } = newCheck(true, 125)
+    const first = createEndedCheckAttempt(check, session, method, 125)
+    const second = sameKey ? first : createEndedCheckAttempt(check, session, method, 125)
+    const previousSequence = snapshot(check).sequence
+    const results = await Promise.allSettled([sendEndedCheckPayment(call, first), sendEndedCheckPayment(call, second)])
+    const saved = snapshot(check)
+    const successes = results.flatMap(result => result.status === 'fulfilled' ? [result.value] : [])
+    assert.equal(successes.length, sameKey ? 2 : 1, JSON.stringify(results))
+    assert.equal(saved.status, 'PAID')
+    assert.equal(saved.session, 'ENDED')
+    assert.equal(saved.sequence, previousSequence + 1)
+    assert.equal(saved.ledger.length, 1)
+    assert.ok([first.idempotencyKey, second.idempotencyKey].includes(saved.ledger[0].key))
+    assert.equal(saved.ledger[0].amount, 125)
+    assert.equal(saved.ledger[0].method, method)
+    for (const receipt of successes) {
+      assert.equal(receipt.invoiceNumber, saved.invoice)
+      assert.equal(receipt.paymentId, saved.ledger[0].id)
+    }
+    const { sequence: _seq, ...siblingAfter } = snapshot(sibling.check)
+    assert.deepEqual(siblingAfter, siblingBefore)
+    console.log(`PASS ${method}: concurrent ${sameKey ? 'same' : 'distinct'} keys, one payment and invoice`)
   }
 }
 

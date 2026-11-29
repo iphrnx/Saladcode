@@ -119,7 +119,7 @@ if (tenantErr) {
 }
 const { data: table } = await admin
   .from("tables")
-  .insert({ tenant_id: tenant.id, name: "T1", seats: 4, area: "Main", active: true })
+  .insert({ tenant_id: tenant.id, name: "T1", seats: 4, area: "Main", active: true, qr_token: crypto.randomUUID() })
   .select()
   .single();
 
@@ -336,7 +336,7 @@ try {
   console.log("\n── tables on the same floor expire independently ──");
   const { data: table2 } = await admin
     .from("tables")
-    .insert({ tenant_id: tenant.id, name: "T2", seats: 2, area: "Main", active: true })
+    .insert({ tenant_id: tenant.id, name: "T2", seats: 2, area: "Main", active: true, qr_token: crypto.randomUUID() })
     .select()
     .single();
   const goneQuiet = await startSession();
