@@ -101,9 +101,11 @@ export function SessionPaymentDialog({
   const [loadError, setLoadError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [activeUnconfirmed, setActiveUnconfirmed] = useState(false)
   /** One key per attempt: a retry after a dropped connection settles the same
    *  payment rather than taking the money twice. */
   const keyRef = useRef<string>('')
+  const activeAttemptBusy = useRef(false)
   const endedAttempts = useRef(new Map<string, EndedCheckAttempt>())
   const endedAttemptBusy = useRef(false)
   const [attemptAmount, setAttemptAmount] = useState<number | null>(null)
@@ -215,6 +217,7 @@ export function SessionPaymentDialog({
     if (!open) {
       setStage('pay')
       setBusy(false)
+      setActiveUnconfirmed(false)
       setError(null)
       setLoadError(null)
       setTotals(null)
@@ -444,9 +447,14 @@ export function SessionPaymentDialog({
       }
       return
     }
-    if (!totals) return
+    if (!totals || activeAttemptBusy.current) return
+    activeAttemptBusy.current = true
     setBusy(true)
     setError(null)
+    const markUnconfirmed = (detail?: string) => {
+      setActiveUnconfirmed(true)
+      setError(detail ? `${detail} ${attemptMessage}` : attemptMessage)
+    }
     try {
       // 1. If check is already settled (Due = 0 and has total > 0 or invoice):
       // Idempotently return the existing settlement and invoice without throwing an error
@@ -483,13 +491,14 @@ export function SessionPaymentDialog({
         if (!cashRes.ok) {
           const body = await cashRes.json().catch(() => null)
           const raw = String(body?.error ?? '')
-          setError(raw || 'The cash payment could not be recorded.')
+          if (activeUnconfirmed || cashRes.status >= 500 || cashRes.status === 408) markUnconfirmed()
+          else setError(raw || 'The cash payment could not be recorded.')
           setFailedAt(new Date())
           setStage('failed')
           return
         }
 
-        const settled = await cashRes.json().catch(() => null)
+        const settled = await cashRes.json()
         await completeSettlement(settled, 'CASH')
         return
       }
@@ -512,7 +521,8 @@ export function SessionPaymentDialog({
         if (!payRes.ok) {
           const body = await payRes.json().catch(() => null)
           const raw = String(body?.error ?? '')
-          setError(
+          if (activeUnconfirmed || payRes.status >= 500 || payRes.status === 408) markUnconfirmed()
+          else setError(
             /still due on this table|already settled/i.test(raw)
               ? 'This bill was settled a moment ago. Nothing more is owed on it.'
               : raw || 'The payment could not be recorded.',
@@ -538,20 +548,20 @@ export function SessionPaymentDialog({
         body: JSON.stringify({ tableId, checkId, sessionId }),
       })
       if (!settleRes.ok) {
-        const body = await settleRes.json().catch(() => null)
-        setError(body?.error ?? 'The payment was taken, but the bill could not be closed.')
+        markUnconfirmed()
         setFailedAt(new Date())
         setStage('failed')
         return
       }
 
-      const settled = await settleRes.json().catch(() => null)
+      const settled = await settleRes.json()
       await completeSettlement(settled, method)
-    } catch (e) {
-      setError(describeFailure(e, 'the payment').message)
+    } catch (err) {
+      markUnconfirmed(describeFailure(err, 'the payment').message)
       setFailedAt(new Date())
       setStage('failed')
     } finally {
+      activeAttemptBusy.current = false
       setBusy(false)
     }
   }
@@ -1028,10 +1038,6 @@ export function SessionPaymentDialog({
             <div className="flex flex-col gap-2">
               <Button
                 onClick={() => {
-                  if (!endedCheckOnly) {
-                    setStage('pay')
-                    if ((totals?.outstanding ?? 0) > 0) keyRef.current = crypto.randomUUID()
-                  }
                   void pay()
                 }}
                 disabled={busy}
@@ -1040,9 +1046,12 @@ export function SessionPaymentDialog({
                 {busy ? <Loader2 className="mr-2 size-4.5 animate-spin" /> : <RotateCw className="mr-2 size-4" />}
                 Retry Payment ({selectedMethod.label})
               </Button>
-              {!endedCheckOnly && <Button
+              {!endedCheckOnly && !activeUnconfirmed && <Button
                 variant="outline"
-                onClick={() => setStage('pay')}
+                onClick={() => {
+                  keyRef.current = crypto.randomUUID()
+                  setStage('pay')
+                }}
                 className="h-10 w-full rounded-xl text-[14px] font-semibold text-foreground hover:bg-secondary cursor-pointer"
               >
                 <CreditCard className="mr-2 size-4 text-muted-foreground" />

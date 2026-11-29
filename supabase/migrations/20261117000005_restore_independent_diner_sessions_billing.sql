@@ -417,7 +417,4 @@ begin
   end if;
 end $$;
 
--- Record migration in schema_migrations
-insert into supabase_migrations.schema_migrations (version, name)
-values ('20261117000005', 'restore_independent_diner_sessions_billing')
-on conflict (version) do nothing;
+-- The Supabase migration runner records this version after applying the SQL.

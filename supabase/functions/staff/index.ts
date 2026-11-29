@@ -237,6 +237,7 @@ async function authenticateStaff(tenantId: string, employeeId: string, pin: stri
     .insert({
       tenant_id: tenantId,
       staff_id: staff.id,
+      token: randomBytes(32).toString("hex"),
       user_agent: req.headers.get("user-agent") || null,
       ip: clientIp(req),
     })
