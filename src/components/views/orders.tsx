@@ -2384,32 +2384,17 @@ function SittingCard({
       data-order-card
       data-session-card={sitting.sessionId ?? undefined}
       className={cn(
-        'group relative flex w-full min-w-0 flex-col gap-2.5 sm:gap-3 rounded-[18px] sm:rounded-[20px] border p-3.5 sm:p-4 transition-all duration-200 overflow-hidden self-start !min-h-0 !h-auto',
-        'bg-gradient-to-b from-white via-white to-orange-50/35 dark:from-card dark:via-card dark:to-orange-950/15',
+        '@container/session relative w-full min-w-0 self-start gap-2.5 rounded-[20px] border p-3 sm:p-4 transition-colors motion-reduce:transition-none',
+        'bg-gradient-to-b from-card via-card to-orange-50/55 dark:to-orange-950/20 shadow-[0_2px_10px_-2px_rgba(15,23,42,0.08)] dark:shadow-[0_4px_14px_-4px_rgba(0,0,0,0.45)]',
         onlyPendingActivation
-          ? 'border-amber-300/80 dark:border-amber-800/60 shadow-[0_2px_10px_-2px_rgba(217,119,6,0.10)] hover:border-amber-400 dark:hover:border-amber-700/70'
-          : active
-            ? 'border-neutral-300/85 dark:border-white/12 shadow-[0_2px_10px_-2px_rgba(15,23,42,0.06)] dark:shadow-[0_4px_14px_-4px_rgba(0,0,0,0.45)] hover:border-primary/45'
-            : 'border-neutral-200/90 dark:border-border/75 shadow-[0_1px_4px_rgba(15,23,42,0.04)] dark:shadow-none hover:border-border',
+          ? 'border-amber-300/90 dark:border-amber-700/75'
+          : 'border-stone-300/90 dark:border-white/16 hover:border-orange-400/55 dark:hover:border-orange-400/40',
       )}
     >
-      {/* Subtle decorative warm accent near top right */}
-      <div
-        aria-hidden="true"
-        className={cn(
-          'pointer-events-none absolute -top-16 -right-16 size-44 rounded-full bg-gradient-to-br to-transparent blur-2xl',
-          onlyPendingActivation
-            ? 'from-amber-400/12 via-amber-200/5 dark:from-amber-500/10'
-            : active
-              ? 'from-orange-400/12 via-orange-200/5 dark:from-orange-500/10'
-              : 'from-neutral-400/8 via-transparent dark:from-neutral-500/5',
-        )}
-      />
-
       {/* Session header */}
-      <div className="relative z-10 flex items-center justify-between gap-2">
-        <div className="flex min-w-0 flex-1 items-center gap-2.5">
-          <span className="grid size-10 sm:size-11 shrink-0 place-items-center rounded-xl bg-orange-500/10 text-orange-600 dark:bg-orange-500/15 dark:text-orange-400 border border-orange-500/20">
+      <div className="flex min-h-11 items-start justify-between gap-1.5">
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          <span className="grid size-9 shrink-0 place-items-center rounded-xl bg-orange-100/85 text-orange-800 dark:bg-orange-400/15 dark:text-orange-300 @[20rem]/session:size-10">
             {sitting.tableName ? (
               <Table2 aria-hidden className="size-5 stroke-[2.2]" />
             ) : sitting.orderType === 'DELIVERY' ? (
@@ -2419,10 +2404,10 @@ function SittingCard({
             )}
           </span>
           <div className="min-w-0 flex-1">
-            <h3 className="text-[20px] sm:text-[22px] font-bold tracking-tight text-foreground leading-tight truncate">
+            <h3 className="text-[20px] @[20rem]/session:text-[23px] font-extrabold leading-[1.14] tracking-tight text-foreground [overflow-wrap:anywhere]">
               {cardName}
             </h3>
-            <p className="mt-0.5 text-[11.5px] font-medium text-muted-foreground truncate leading-tight">
+            <p className="mt-1 text-[11px] font-medium leading-snug text-muted-foreground [overflow-wrap:anywhere]">
               {sitting.tableName
                 ? [sitting.area, sitting.seats ? `${sitting.seats} Seats` : null].filter(Boolean).join(' • ')
                 : ORDER_TYPE_LABEL[sitting.orderType] ?? sitting.orderType}
@@ -2430,15 +2415,15 @@ function SittingCard({
           </div>
         </div>
 
-        <div className="flex shrink-0 items-center gap-1 sm:gap-1.5">
+        <div className="flex shrink-0 items-center gap-0.5">
           <span
             className={cn(
-              'inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-semibold border transition-colors',
+              'inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-1 text-[11px] font-bold leading-none',
               onlyPendingActivation
-                ? 'bg-amber-500/12 text-amber-800 border-amber-500/25 dark:bg-amber-500/15 dark:text-amber-300 dark:border-amber-500/30'
+                ? 'bg-amber-100 text-amber-950 dark:bg-amber-400/15 dark:text-amber-200'
                 : active
-                  ? 'bg-emerald-500/12 text-emerald-700 border-emerald-500/25 dark:bg-emerald-500/15 dark:text-emerald-300 dark:border-emerald-500/30'
-                  : 'bg-secondary text-muted-foreground border-border/60',
+                  ? 'bg-emerald-100 text-emerald-900 dark:bg-emerald-400/15 dark:text-emerald-200'
+                  : 'bg-secondary text-muted-foreground',
             )}
           >
             <span
@@ -2460,7 +2445,7 @@ function SittingCard({
                 variant="ghost"
                 size="icon"
                 aria-label="More session actions"
-                className="size-8.5 shrink-0 rounded-full text-muted-foreground hover:text-foreground hover:bg-orange-500/10 cursor-pointer"
+                className="size-11 shrink-0 rounded-xl text-muted-foreground hover:bg-orange-500/10 hover:text-foreground cursor-pointer"
               >
                 <MoreHorizontal aria-hidden className="size-5" />
               </Button>
@@ -2500,19 +2485,19 @@ function SittingCard({
       </div>
 
       {/* Session metadata strip */}
-      <div className="relative z-10 grid grid-cols-4 divide-x divide-orange-500/15 dark:divide-white/10 rounded-xl bg-orange-500/[0.06] dark:bg-white/[0.04] border border-orange-500/15 dark:border-white/[0.08] py-1.5 px-1">
+      <div className="grid grid-cols-4 divide-x divide-orange-800/12 rounded-xl bg-orange-100/55 px-0.5 py-1.5 dark:divide-white/12 dark:bg-orange-300/[0.08]">
         {sessionStats.map(({ icon: Icon, full, count, suffix, title }) => (
           <div
             key={title}
             title={title}
-            className="flex min-w-0 items-center justify-center gap-1 px-0.5 sm:px-1 text-center"
+            className="flex min-w-0 flex-wrap content-center items-center justify-center gap-x-1 gap-y-0.5 px-0.5 text-center"
           >
-            <Icon aria-hidden className="size-3.5 shrink-0 text-orange-500 dark:text-orange-400 stroke-[2.2]" />
-            <span className="text-[11px] min-[360px]:text-xs font-semibold text-foreground/90 truncate">
+            <Icon aria-hidden className="size-3.5 shrink-0 text-orange-700 dark:text-orange-300 stroke-[2.2]" />
+            <span className="min-w-0 text-[11px] font-semibold leading-tight text-foreground tabular-nums [overflow-wrap:anywhere]">
               {count ? (
                 <>
                   <span>{count}</span>
-                  <span className="hidden min-[350px]:inline"> {suffix}</span>
+                  <span> {suffix}</span>
                 </>
               ) : (
                 full
@@ -2528,7 +2513,7 @@ function SittingCard({
         role="region"
         aria-label={`Orders for ${cardName}`}
         tabIndex={0}
-        className="relative z-10 min-h-0 space-y-1.5 sm:space-y-2 max-h-[min(56vh,30rem)] overflow-y-auto pr-0.5 scrollbar-thin"
+        className="min-h-0 space-y-1.5 max-h-[min(56vh,30rem)] overflow-y-auto scrollbar-thin focus-visible:rounded-[14px] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary/60"
       >
         {sitting.orders.map((order) => (
           <OrderRow
@@ -2546,23 +2531,28 @@ function SittingCard({
       </div>
 
       {/* Payment summary and bottom actions */}
-      <div className="relative z-10 pt-0">
-        <div className="rounded-[14px] border border-orange-500/15 dark:border-white/10 bg-orange-500/[0.05] dark:bg-white/[0.03] p-2.5">
-          <dl aria-label="Bill totals" className="grid grid-cols-3 divide-x divide-orange-500/15 dark:divide-white/10">
+      <div className="grid min-w-0 gap-2.5">
+        <div className="rounded-[14px] border border-orange-900/12 bg-orange-100/45 px-0.5 py-2 dark:border-white/12 dark:bg-orange-300/[0.07]">
+          <dl aria-label="Bill totals" className="grid grid-cols-3 divide-x divide-orange-900/12 dark:divide-white/12">
             <Figure label="Total" icon={Layers} amount={billTotal} currencySymbol={currencySymbol} />
             <Figure label="Due" icon={ReceiptText} amount={billDue} currencySymbol={currencySymbol} tone={billDue ? 'due' : undefined} />
             <Figure label="Paid" icon={Wallet} amount={billPaid} currencySymbol={currencySymbol} tone="paid" />
           </dl>
         </div>
 
-        <div className="mt-2.5 flex flex-wrap items-center gap-2">
+        <div className={cn(
+          'grid min-w-0 items-stretch gap-1.5',
+          active
+            ? '@[16.5rem]/session:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]'
+            : 'grid-cols-[minmax(0,1fr)_auto] @[21rem]/session:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)]',
+        )}>
           {active ? <div
             data-serve-chip
             className={cn(
-              'flex h-11 shrink-0 items-center justify-center gap-1.5 rounded-xl px-3.5 text-center text-xs font-bold whitespace-nowrap transition-colors duration-200 border',
+              'flex min-h-11 min-w-0 items-center justify-center gap-1.5 rounded-xl border px-2 py-1.5 text-center text-[11px] font-bold leading-tight [overflow-wrap:anywhere]',
               sitting.allServed
-                ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:border-emerald-500/35 dark:bg-emerald-500/15 dark:text-emerald-300'
-                : 'border-orange-500/30 bg-orange-500/[0.07] text-orange-700 dark:border-orange-500/35 dark:bg-orange-500/10 dark:text-orange-300',
+                ? 'border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-400/30 dark:bg-emerald-400/10 dark:text-emerald-200'
+                : 'border-orange-300/80 bg-orange-50 text-orange-900 dark:border-orange-400/35 dark:bg-orange-400/10 dark:text-orange-200',
             )}
           >
             <ConciergeBell
@@ -2571,17 +2561,17 @@ function SittingCard({
                 'size-3.5 shrink-0 transition-colors duration-200 stroke-[2.2]',
                 sitting.allServed
                   ? 'text-emerald-600 dark:text-emerald-400'
-                  : 'text-orange-500 dark:text-orange-400',
+                  : 'text-orange-700 dark:text-orange-300',
               )}
             />
             <span>{servingLabel}</span>
           </div> : <>
-            <span className="min-w-0 text-xs font-semibold text-muted-foreground">{paymentLabel}</span>
+            <span className="min-w-0 self-center text-xs font-semibold text-muted-foreground [overflow-wrap:anywhere]">{paymentLabel}</span>
             <Button size="sm" variant="outline" disabled={awaiting} onClick={() => onBill(sitting, false)} className="h-11 gap-1.5 rounded-xl px-3 text-xs font-semibold">
               <ReceiptText aria-hidden className="size-4" /> Bill
             </Button>
           </>}
-          {settlementRetryOrder ? <Button type="button" variant="outline" disabled={retryingSettlement} onClick={() => onRetrySettlement(settlementRetryOrder)} className="h-11 flex-1 min-w-[10.5rem] rounded-xl">
+          {settlementRetryOrder ? <Button type="button" variant="outline" disabled={retryingSettlement} onClick={() => onRetrySettlement(settlementRetryOrder)} className="h-auto min-h-11 min-w-0 whitespace-normal rounded-xl px-2.5 py-1.5">
             Retry settlement
           </Button> : <Button
             disabled={active && !canPay}
@@ -2592,11 +2582,12 @@ function SittingCard({
               else if (!active) onOpenOrders(sitting)
             }}
             className={cn(
-              'h-11 flex-1 min-w-[10.5rem] gap-1.5 rounded-xl px-4 text-center font-bold text-xs sm:text-[13.5px] whitespace-nowrap transition-all duration-200',
+              'h-auto min-h-11 min-w-0 gap-1 rounded-xl px-2.5 py-1.5 text-center text-xs font-bold leading-tight whitespace-normal transition-colors motion-reduce:transition-none',
+              !active && 'col-span-full @[21rem]/session:col-span-1',
               canPay
-                ? 'bg-gradient-to-r from-orange-500 to-orange-600 hover:from-orange-600 hover:to-orange-700 text-white shadow-sm shadow-orange-500/25 active:scale-[0.99] cursor-pointer'
+                ? 'border border-orange-700 bg-gradient-to-br from-orange-700 to-orange-800 text-white shadow-[0_5px_12px_-6px_rgba(194,65,12,0.75)] hover:from-orange-800 hover:to-orange-900 dark:border-orange-500/50 cursor-pointer'
                 : active
-                  ? 'border border-neutral-200/80 bg-neutral-100 text-neutral-400 dark:border-border/60 dark:bg-secondary/40 dark:text-muted-foreground/50 shadow-none disabled:opacity-70 disabled:cursor-not-allowed disabled:pointer-events-none'
+                  ? 'border border-border bg-muted text-muted-foreground dark:border-white/15 dark:bg-secondary shadow-none disabled:opacity-100 disabled:cursor-not-allowed'
                   : 'border border-border bg-card text-foreground hover:bg-secondary cursor-pointer shadow-xs',
             )}
           >
@@ -2621,8 +2612,8 @@ function Figure({ icon: Icon, label, amount, currencySymbol, tone }: {
   tone?: 'paid' | 'due'
 }) {
   return (
-    <div className="flex min-w-0 flex-col items-center justify-center px-1.5 py-0.5 text-center">
-      <div className="flex items-center gap-1.5 mb-1">
+    <div className="flex min-w-0 flex-col items-center gap-0.5 px-1 py-0.5 text-center">
+      <div className="flex items-center gap-1">
         {Icon && (
           <Icon
             aria-hidden
@@ -2636,9 +2627,9 @@ function Figure({ icon: Icon, label, amount, currencySymbol, tone }: {
       <dd
         aria-label={amount === null ? 'Unknown' : undefined}
         className={cn(
-          'text-[18px] sm:text-[20px] font-extrabold tabular-nums leading-tight tracking-tight [overflow-wrap:anywhere]',
-          tone === 'paid' && 'text-emerald-600 dark:text-emerald-400',
-          tone === 'due' && 'text-orange-600 dark:text-orange-400',
+          'text-[18px] @[20rem]/session:text-[21px] font-extrabold tabular-nums leading-tight tracking-tight [overflow-wrap:anywhere]',
+          tone === 'paid' && 'text-emerald-700 dark:text-emerald-300',
+          tone === 'due' && 'text-orange-800 dark:text-orange-300',
           !tone && 'text-foreground',
         )}
       >
@@ -2653,11 +2644,11 @@ function DishThumb({ src, className }: { src?: string; className?: string }) {
   return (
     <span
       className={cn(
-        'relative grid size-8 sm:size-9 shrink-0 place-items-center overflow-hidden rounded-lg bg-orange-50/70 text-muted-foreground border border-neutral-200/70 dark:border-border/60 dark:bg-secondary/60',
+        'relative grid size-8 shrink-0 place-items-center overflow-hidden rounded-lg border border-orange-900/10 bg-orange-50 text-orange-700 dark:border-white/10 dark:bg-secondary dark:text-orange-300',
         className,
       )}
     >
-      <Utensils aria-hidden className="size-3.5 text-orange-400/80" />
+      <Utensils aria-hidden className="size-3.5" />
       {src && failedSrc !== src && (
         // Menu image URLs are already supplied by the existing menu data.
         <img
@@ -2705,17 +2696,16 @@ function OrderRow({
       : order.status === 'CANCELLED' ? XCircle : CircleCheck
   const statusLabel = order.status === 'PENDING_ACTIVATION' ? 'Awaiting Acceptance' : state?.label ?? order.status
   const previewNames = order.items.map((item) => item.name).join(', ')
-  const visibleItems = showAllItems ? order.items : order.items.slice(0, 2)
   const overflowItemCount = order.items.length - 2
 
   return (
     <div
       data-order-row={order.id}
       className={cn(
-        'overflow-hidden rounded-xl sm:rounded-[14px] border bg-card transition-colors duration-[250ms] ease-in-out motion-reduce:transition-none',
+        'min-w-0 overflow-hidden rounded-[14px] border bg-card transition-colors duration-[250ms] ease-in-out motion-reduce:transition-none',
         expanded
           ? 'border-orange-400/60 dark:border-primary/45 shadow-xs'
-          : 'border-neutral-200/90 dark:border-white/10 hover:border-orange-300/75 dark:hover:border-white/20',
+          : 'border-stone-300/75 dark:border-white/14 hover:border-orange-300/75 dark:hover:border-white/20',
       )}
     >
       <button
@@ -2725,14 +2715,14 @@ function OrderRow({
         aria-controls={id}
         aria-label={`Order #${order.orderNumber}, ${statusLabel}`}
         className={cn(
-          'group block w-full p-2.5 sm:p-3 text-left cursor-pointer transition-colors duration-[250ms] ease-in-out motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/60',
+          'group block min-h-11 w-full border-b px-2.5 py-2 @[20rem]/session:px-3 text-left cursor-pointer transition-colors duration-[250ms] ease-in-out motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary/60',
           expanded
-            ? 'rounded-t-xl sm:rounded-t-[14px] bg-orange-500/[0.06] dark:bg-orange-500/[0.08] border-b border-orange-500/15 dark:border-white/10'
-            : 'rounded-xl sm:rounded-[14px] bg-transparent hover:bg-orange-500/[0.03] dark:hover:bg-white/[0.02]',
+            ? 'border-orange-500/15 bg-orange-500/[0.06] dark:border-white/10 dark:bg-orange-500/[0.08]'
+            : 'border-transparent bg-transparent hover:bg-orange-500/[0.03] dark:hover:bg-white/[0.02]',
         )}
       >
-        <span className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
-          <span className="flex min-w-0 items-center gap-1.5">
+        <span className="flex flex-wrap items-center justify-between gap-x-1.5 gap-y-1">
+          <span className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5">
             <span
               aria-hidden
               className="h-4 w-[3px] rounded-full bg-orange-500 shrink-0"
@@ -2742,16 +2732,16 @@ function OrderRow({
             <time
               dateTime={order.createdAt}
               title={orderWhen(order.createdAt, { timeZone, now })}
-              className="flex min-w-0 items-center gap-1 text-[11.5px] text-muted-foreground font-medium"
+              className="flex min-w-0 items-center gap-1 text-[11px] leading-tight text-muted-foreground font-medium"
             >
               <Clock aria-hidden className="size-3 text-muted-foreground/70 shrink-0" />
-              <span className="truncate">{formatOrderRelativeTime(order.createdAt, timeZone, now)}</span>
+              <span className="[overflow-wrap:anywhere]">{formatOrderRelativeTime(order.createdAt, timeZone, now)}</span>
             </time>
           </span>
 
           <span
             className={cn(
-              'ml-auto flex max-w-full shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold border transition-colors',
+              'ml-auto flex max-w-full items-center gap-1 rounded-full border px-1.5 py-0.5 text-[11px] font-semibold leading-tight',
               order.status === 'PREPARING'
                 ? 'bg-blue-500/12 text-blue-700 border-blue-500/25 dark:bg-blue-500/15 dark:text-blue-300 dark:border-blue-500/30'
                 : ['PENDING', 'PENDING_ACTIVATION'].includes(order.status)
@@ -2762,7 +2752,7 @@ function OrderRow({
             )}
           >
             <StatusIcon aria-hidden className="size-3 shrink-0" />
-            <span className="truncate">{statusLabel}</span>
+            <span className="min-w-0 [overflow-wrap:anywhere]">{statusLabel}</span>
             <ChevronRight
               aria-hidden
               className={cn(
@@ -2783,7 +2773,7 @@ function OrderRow({
         >
           <span className="min-h-0 overflow-hidden">
             {order.items.length > 0 && (
-              <span className="flex min-w-0 items-center gap-1.5 pt-1.5 pl-0.5">
+              <span className="flex min-w-0 items-center gap-1.5 pt-1.5">
                 {/* 1st thumbnail: always visible */}
                 <DishThumb src={dishImages[order.items[0]?.menuItemId]} />
 
@@ -2795,25 +2785,25 @@ function OrderRow({
                 {/* 3rd thumbnail: visible on wider screens if space allows */}
                 {order.items.length >= 3 && (
                   <DishThumb
-                    className="hidden min-[400px]:grid sm:hidden md:grid lg:hidden xl:grid"
+                    className="hidden @[20rem]/session:grid"
                     src={dishImages[order.items[2]?.menuItemId]}
                   />
                 )}
 
                 {/* +N badge when items exceed what's visible */}
                 {order.items.length > 3 ? (
-                  <span className="grid size-8 sm:size-9 shrink-0 place-items-center rounded-lg bg-orange-50 dark:bg-orange-950/40 border border-orange-200/70 dark:border-orange-900/50 text-xs font-bold text-orange-700 dark:text-orange-400">
-                    <span className="min-[400px]:hidden sm:inline md:hidden lg:inline xl:hidden">+{order.items.length - 2}</span>
-                    <span className="hidden min-[400px]:inline sm:hidden md:inline lg:hidden xl:inline">+{order.items.length - 3}</span>
+                  <span className="grid h-8 min-w-8 shrink-0 place-items-center rounded-lg border border-orange-900/10 bg-orange-100/65 px-1 text-[11px] font-bold tabular-nums text-orange-800 dark:border-white/10 dark:bg-orange-400/15 dark:text-orange-300">
+                    <span className="@[20rem]/session:hidden">+{order.items.length - 2}</span>
+                    <span className="hidden @[20rem]/session:inline">+{order.items.length - 3}</span>
                   </span>
                 ) : order.items.length === 3 ? (
-                  <span className="min-[400px]:hidden sm:grid md:hidden lg:grid xl:hidden grid size-8 sm:size-9 shrink-0 place-items-center rounded-lg bg-orange-50 dark:bg-orange-950/40 border border-orange-200/70 dark:border-orange-900/50 text-xs font-bold text-orange-700 dark:text-orange-400">
+                  <span className="grid size-8 shrink-0 place-items-center rounded-lg border border-orange-900/10 bg-orange-100/65 text-[11px] font-bold tabular-nums text-orange-800 dark:border-white/10 dark:bg-orange-400/15 dark:text-orange-300 @[20rem]/session:hidden">
                     +1
                   </span>
                 ) : null}
 
-                <span className="min-w-0 flex-1 pl-1">
-                  <span className="line-clamp-2 text-xs leading-snug font-medium text-foreground/80">
+                <span className="min-w-0 flex-1 pl-0.5">
+                  <span className="line-clamp-2 text-xs leading-tight font-medium text-foreground/85 [overflow-wrap:anywhere]">
                     {previewNames}
                   </span>
                 </span>
@@ -2833,47 +2823,59 @@ function OrderRow({
         )}
       >
         <div className="min-h-0 overflow-hidden">
-          <div className="p-2.5 sm:p-3 pt-1.5">
+          <div className="px-2.5 pb-1.5 @[20rem]/session:px-3">
             {order.items.length > 0 ? (
               <>
-                <ul className="divide-y divide-border/50">
-                  {visibleItems.map((item) => (
+                <ul>
+                  {order.items.map((item, index) => (
                     <li
                       key={item.id}
-                      className="grid grid-cols-[auto_minmax(0,1fr)_auto_minmax(3.5rem,auto)] items-center gap-2 sm:gap-2.5 py-2 pl-0.5 text-xs sm:text-[13px]"
+                      aria-hidden={index > 1 && !showAllItems ? true : undefined}
+                      className={cn(
+                        // Keep overflow rows in the height transition when Show more resets.
+                        index > 1 && 'grid transition-[grid-template-rows,opacity] duration-[250ms] ease-in-out motion-reduce:transition-none',
+                        index > 1 && (showAllItems ? 'grid-rows-[1fr] opacity-100' : 'grid-rows-[0fr] opacity-0'),
+                      )}
                     >
-                      <DishThumb className="size-8.5 sm:size-9" src={dishImages[item.menuItemId]} />
-                      <div className="min-w-0 [overflow-wrap:anywhere]">
-                        <p className="font-bold text-xs sm:text-[13.5px] text-foreground leading-tight">
-                          {item.name}
-                        </p>
-                        {(item.portion || item.notes || (item.kotNumber && item.kotNumber > 1)) && (
-                          <p className="mt-0.5 text-[11px] leading-tight text-muted-foreground">
-                            {[
-                              item.portion,
-                              item.kotNumber && item.kotNumber > 1 ? `KOT ${item.kotNumber}` : null,
-                              item.notes,
-                            ]
-                              .filter(Boolean)
-                              .join(' • ')}
-                          </p>
-                        )}
+                      <div className={index > 1 ? 'min-h-0 overflow-hidden' : undefined}>
+                        <div className={cn(
+                          'grid min-w-0 grid-cols-[auto_minmax(0,1fr)_auto_minmax(0,29%)] items-center gap-1.5 py-1.5',
+                          index > 0 && 'border-t border-border/50',
+                        )}>
+                          <DishThumb src={dishImages[item.menuItemId]} />
+                          <div className="min-w-0 [overflow-wrap:anywhere]">
+                            <p className="font-bold text-xs sm:text-[13.5px] text-foreground leading-tight">
+                              {item.name}
+                            </p>
+                            {(item.portion || item.notes || (item.kotNumber && item.kotNumber > 1)) && (
+                              <p className="mt-0.5 text-[11px] leading-tight text-muted-foreground">
+                                {[
+                                  item.portion,
+                                  item.kotNumber && item.kotNumber > 1 ? `KOT ${item.kotNumber}` : null,
+                                  item.notes,
+                                ]
+                                  .filter(Boolean)
+                                  .join(' • ')}
+                              </p>
+                            )}
+                          </div>
+                          <span className="font-semibold tabular-nums text-muted-foreground text-xs sm:text-[13px]">
+                            ×{item.quantity}
+                          </span>
+                          <span className="min-w-0 text-right text-xs font-bold tabular-nums text-foreground [overflow-wrap:anywhere]">
+                            {compactMoney(currencySymbol, item.price * item.quantity)}
+                          </span>
+                        </div>
                       </div>
-                      <span className="font-semibold tabular-nums text-muted-foreground text-xs sm:text-[13px]">
-                        ×{item.quantity}
-                      </span>
-                      <span className="text-right font-bold tabular-nums text-foreground text-xs sm:text-[13.5px]">
-                        {compactMoney(currencySymbol, item.price * item.quantity)}
-                      </span>
                     </li>
                   ))}
                 </ul>
                 {order.items.length > 2 && (
-                  <div className="flex items-center justify-center pt-1.5 pb-0.5">
+                  <div className="flex items-center justify-center border-t border-border/40">
                     <button
                       type="button"
                       onClick={() => setShowAllItems((prev) => !prev)}
-                      className="inline-flex items-center gap-1 text-xs font-semibold text-orange-700 hover:text-orange-800 dark:text-orange-400 dark:hover:text-orange-300 transition-colors cursor-pointer"
+                      className="inline-flex min-h-11 max-w-full items-center gap-1 rounded-lg px-2 text-xs font-semibold text-orange-700 hover:bg-orange-500/[0.07] dark:text-orange-300 dark:hover:bg-orange-400/10 transition-colors cursor-pointer"
                     >
                       <span>
                         {showAllItems
@@ -2899,11 +2901,11 @@ function OrderRow({
                 Note: {order.notes}
               </p>
             )}
-            <div className="flex items-center justify-end border-t border-border/50 pt-2 pb-0.5 px-1">
+            <div className="flex items-center justify-end border-t border-border/50">
               <button
                 type="button"
                 onClick={onOpen}
-                className="inline-flex items-center gap-1 text-xs font-semibold text-orange-700 hover:text-orange-800 dark:text-orange-400 dark:hover:text-orange-300 transition-colors cursor-pointer"
+                className="inline-flex min-h-11 max-w-full items-center gap-1 rounded-lg px-2 text-xs font-semibold text-orange-700 hover:bg-orange-500/[0.07] dark:text-orange-300 dark:hover:bg-orange-400/10 transition-colors cursor-pointer"
               >
                 <span>Order details</span>
                 <ChevronRight aria-hidden className="size-3.5 stroke-[2.2]" />
