@@ -26,7 +26,7 @@ import {
 } from 'lucide-react'
 import { toast } from 'sonner'
 
-import { AnalyticsPayload } from './analytics/types'
+import { AnalyticsPayload, restaurantRefundReportRows } from './analytics/types'
 import { FinancialOverview } from './analytics/financial-overview'
 import { RevenueAndChannels } from './analytics/revenue-and-channels'
 import { ItemsAndCategories } from './analytics/items-and-categories'
@@ -181,6 +181,7 @@ export function AnalyticsView() {
     push('Average Order Value', money(analytics.avgOrder))
     push('Net Sales', money(analytics.netSales ?? 0))
     push('Tax Collected (GST)', money(analytics.taxCollected ?? 0))
+    for (const [label, amount] of restaurantRefundReportRows(analytics)) push(label, money(amount))
     if (analytics.serviceChargeCollected) {
       push('Service Charge Collected', money(analytics.serviceChargeCollected))
     }
@@ -193,11 +194,14 @@ export function AnalyticsView() {
       push('Cash', pm.cash.count, money(pm.cash.amount), money(pm.cash.refunds ?? 0), money(pm.cash.net ?? pm.cash.amount))
       push('UPI', pm.upi.count, money(pm.upi.amount), money(pm.upi.refunds ?? 0), money(pm.upi.net ?? pm.upi.amount))
       push('Card', pm.card.count, money(pm.card.amount), money(pm.card.refunds ?? 0), money(pm.card.net ?? pm.card.amount))
-      if (pm.other && pm.other.count > 0) {
+      if (pm.other && (pm.other.count > 0 || (pm.other.refunds ?? 0) > 0)) {
         push('Other / Legacy', pm.other.count, money(pm.other.amount), money(pm.other.refunds ?? 0), money(pm.other.net ?? pm.other.amount))
       }
       if (pm.unattributedRefunds && pm.unattributedRefunds.count > 0) {
         push('Refunds (Method Unavailable)', pm.unattributedRefunds.count, '0.00', money(pm.unattributedRefunds.amount), money(-pm.unattributedRefunds.amount))
+      }
+      if (pm.totalCollected !== undefined && pm.totalRefunds !== undefined && pm.totalNet !== undefined) {
+        push('Total', pm.cash.count + pm.upi.count + pm.card.count + (pm.other?.count ?? 0), money(pm.totalCollected), money(pm.totalRefunds), money(pm.totalNet))
       }
       blank()
     }

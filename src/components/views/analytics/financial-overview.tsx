@@ -10,7 +10,7 @@ import {
   ArrowUpRight,
   ArrowDownRight,
 } from 'lucide-react'
-import { AnalyticsPayload, calcPctChange, formatINR } from './types'
+import { AnalyticsPayload, calcPctChange, formatINR, restaurantRefundReportRows } from './types'
 
 interface FinancialOverviewProps {
   analytics: AnalyticsPayload | null
@@ -100,6 +100,13 @@ export function FinancialOverview({
           accent="blue"
         />
       </div>
+      {analytics && !loading && restaurantRefundReportRows(analytics).length > 0 && (
+        <dl aria-label="Confirmed restaurant refund adjustments" className="grid grid-cols-2 gap-2 rounded-lg border p-3 text-xs lg:grid-cols-4">
+          {restaurantRefundReportRows(analytics).map(([label, amount]) => <div key={label}>
+            <dt className="text-muted-foreground">{label}</dt><dd className="font-semibold tabular-nums">{formatINR(amount, sym)}</dd>
+          </div>)}
+        </dl>
+      )}
     </section>
   )
 }

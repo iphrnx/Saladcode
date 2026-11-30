@@ -25,8 +25,19 @@ export function sessionFinancialState(sitting: {
 
 export function canStartSessionRefund(issued: IssuedCheck | undefined, independentEnded: boolean) {
   if (!independentEnded || !issued || issued.status !== 'PAID' || !issued.invoiceNumber || !issued.invoiceDate || !issued.closedAt ||
-    issued.refund !== null || issued.payments.length !== 1) return false
+    issued.payments.length !== 1) return false
   const payment = issued.payments[0]
-  return payment.status === 'SUCCEEDED' && ['CASH', 'UPI', 'CARD'].includes(payment.method) &&
+  const available = issued.refund === null || (issued.refund?.status === 'PENDING_CONFIRMATION' &&
+    Boolean(issued.refund.attemptKey) && issued.refund.amount === payment.amount)
+  return available && payment.status === 'SUCCEEDED' && ['CASH', 'UPI', 'CARD'].includes(payment.method) &&
     payment.amount > 0 && payment.amount === issued.totals.total && issued.totals.paid === issued.totals.total
+}
+
+// A request started before reserve/confirm may arrive after the mutation. The
+// ledger never releases a reservation or reopens a confirmed refund.
+export function mergeIssuedCheck(current: IssuedCheck | undefined, incoming: IssuedCheck): IssuedCheck {
+  if (current?.checkId !== incoming.checkId) return incoming
+  if (current.refund?.status === 'CONFIRMED' && incoming.refund?.status !== 'CONFIRMED') return current
+  if (current.refund?.status === 'PENDING_CONFIRMATION' && !incoming.refund) return current
+  return incoming
 }

@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useApp, type CheckSummary, type Order, type OrderItem } from '@/components/app/data-context'
 import { reconcileOrderExpansion, toggleOrderExpansion, type OrderExpansion } from './order-expansion'
-import { canStartSessionRefund, sessionFinancialState, type IssuedCheck } from './orders-session-state'
+import { canStartSessionRefund, mergeIssuedCheck, sessionFinancialState, type IssuedCheck } from './orders-session-state'
 import { SessionDetailsDialog, SessionCancelDialog, SessionRefundDialog } from './orders-session-dialogs'
 import { cn } from '@/lib/utils'
 import { useT } from '@/lib/i18n'
@@ -642,21 +642,26 @@ export function OrdersView() {
     if (!issuedIds || !canReadOrders) return
     const cancellation = new AbortController()
     const ids = issuedIds.split(',')
+    let loading = false
     const load = async () => {
-      for (let i = 0; i < ids.length && !cancellation.signal.aborted; i += 4) {
+      if (loading) return
+      loading = true
+      try { for (let i = 0; i < ids.length && !cancellation.signal.aborted; i += 4) {
         const batch = await Promise.all(ids.slice(i, i + 4).map(async id => [id, await readIssued(id, cancellation.signal).catch(() => null)] as const))
         if (cancellation.signal.aborted) break
         setIssuedBills(prev => {
           const next = { ...prev }
-          for (const [id, bill] of batch) if (bill && prev[id]?.refund?.status !== 'CONFIRMED' && prev[id]?.refund?.status !== 'PENDING_CONFIRMATION') next[id] = bill
+          for (const [id, bill] of batch) if (bill) next[id] = mergeIssuedCheck(prev[id], bill)
           return next
         })
-      }
+      } } finally { loading = false }
     }
     const refreshIssued = () => { if (!document.hidden) void load() }
     refreshIssued()
     window.addEventListener('focus', refreshIssued)
-    return () => { cancellation.abort(); window.removeEventListener('focus', refreshIssued) }
+    document.addEventListener('visibilitychange', refreshIssued)
+    const timer = window.setInterval(refreshIssued, 20_000)
+    return () => { cancellation.abort(); window.clearInterval(timer); window.removeEventListener('focus', refreshIssued); document.removeEventListener('visibilitychange', refreshIssued) }
   }, [issuedIds, canReadOrders, readIssued, tenant?.id])
 
   const sessionFor = (key: string | null) => sittings.find(s => s.key === key)
@@ -1095,11 +1100,7 @@ export function OrdersView() {
                   if (!canRefund || !sitting.checkId) return
                   const bill = await readIssued(sitting.checkId).catch(() => null)
                   const checkId = sitting.checkId
-                  setIssuedBills(prev => {
-                    const next = { ...prev }
-                    if (bill) next[checkId] = bill; else delete next[checkId]
-                    return next
-                  })
+                  if (bill) setIssuedBills(prev => ({ ...prev, [checkId]: mergeIssuedCheck(prev[checkId], bill) }))
                   if (bill && canStartSessionRefund(bill, independentEnded(sitting))) setRefundSittingKey(sitting.key)
                   else toast.error('This payment is not available for a full refund.')
                 }}
@@ -1524,11 +1525,14 @@ export function OrdersView() {
           if (!cancellableSessionOrders(cancelSitting).some(o => o.id === order.id)) throw new Error('Order is no longer eligible')
           await handleCancelOrder(order, reason); void refresh()
         }} />}
-      {refundSitting?.sessionId && canRefund && canReadOrders && issuedFor(refundSitting) && <SessionRefundDialog
+      {refundSitting?.sessionId && canRefund && canReadOrders && issuedFor(refundSitting) && <SessionRefundDialog key={refundSitting.sessionId}
         info={sessionInfo(refundSitting)} restaurant={tenant.name} sessionId={refundSitting.sessionId} issued={issuedFor(refundSitting)!}
-        close={() => setRefundSittingKey(null)} onState={refund => {
+        close={() => setRefundSittingKey(null)} reconcile={async () => {
+          const bill = await readIssued(refundSitting.checkId!).catch(() => null)
+          return bill?.refund
+        }} onState={refund => {
           const id = refundSitting.checkId!
-          setIssuedBills(prev => prev[id] ? { ...prev, [id]: { ...prev[id], refund } } : prev)
+          setIssuedBills(prev => prev[id] ? { ...prev, [id]: mergeIssuedCheck(prev[id], { ...prev[id], refund }) } : prev)
         }} />}
       <AddItemsModal
         open={Boolean(addItemsOrder) && (addItemsSittingKey ? Boolean(canCreateSessionOrder && addSitting && acceptsSessionOrders(addSitting)) : !isEndedOrder(addItemsOrder?.id))}
@@ -2351,7 +2355,8 @@ function SittingCard({
       .reduce((quantity, item) => quantity + item.quantity, 0),
     0,
   )
-  const financial = sessionFinancialState(sitting, issued)
+  const billTotal = sitting.total
+  const financial = sessionFinancialState({ ...sitting, total: billTotal }, issued)
   const servingLabel = onlyPendingActivation ? 'Awaiting Acceptance'
     : validOrders.length === 0 ? 'No Items to Serve'
       : validOrders.every((order) => order.status === 'PREPARING') ? 'All Items Preparing'
@@ -2466,7 +2471,7 @@ function SittingCard({
               {canRead && <DropdownMenuItem disabled={!issued} onSelect={() => onBill(sitting, 'receipt')}><Printer /> Print Receipt</DropdownMenuItem>}
               {(canCancel || canRefund) && (canRead || canAddItems) && <DropdownMenuSeparator />}
               {canCancel && <DropdownMenuItem disabled={!cancellableSessionOrders(sitting).length || paymentBusy} onSelect={onCancel} className="text-destructive"><Trash2 /> Cancel Order</DropdownMenuItem>}
-              {canRefund && <DropdownMenuItem disabled={paymentBusy || !canStartSessionRefund(issued, independentEnded(sitting))} onSelect={onRefund}><ReceiptText /> Issue Refund</DropdownMenuItem>}
+              {canRefund && <DropdownMenuItem disabled={paymentBusy || !canStartSessionRefund(issued, independentEnded(sitting))} onSelect={onRefund}><ReceiptText /> {issued?.refund?.status === 'PENDING_CONFIRMATION' && issued.refund.attemptKey ? 'Resume Refund' : 'Issue Refund'}</DropdownMenuItem>}
             </DropdownMenuContent>
           </DropdownMenu>}
         </div>

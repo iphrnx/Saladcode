@@ -28,11 +28,18 @@ export const edgeFetch = async (path, options) => {
     const body=JSON.parse(options.body); window.fixtureRequests.push({path:url.pathname,body});
     if (url.pathname === '/api/orders') return Response.json({...orders[0],id:'new-order',orderNumber:820,status:'PENDING'});
     if (url.pathname === '/api/orders/active/cancel') return Response.json({order:{...orders[0],status:'CANCELLED'}});
-    if (url.pathname === '/api/bill/refund') return Response.json(body.step==='reserve'?{status:'PENDING_CONFIRMATION',attemptKey:body.attemptKey,amount:1123.5}:{status:'CONFIRMED',refundNumber:'RF-747',amount:1123.5});
+    if (url.pathname === '/api/bill/refund') {
+      const response=await fetch('/fixture-refund', {method:'POST',body:JSON.stringify(body)});
+      if (sessionStorage.getItem('drop-refund-'+body.step)) {
+        sessionStorage.removeItem('drop-refund-'+body.step); throw new TypeError('Fixture lost response');
+      }
+      return response;
+    }
     return new Response('{}',{status:404});
   }
   if (!checkId || !checks[checkId]) return new Response('{}',{status:404});
-  const c=checks[checkId], refund=checkId==='refunded-check'?{status:'CONFIRMED',amount:1123.5,refundNumber:'RF-749'}:null;
+  const c=checks[checkId], refund=checkId==='refunded-check'?{status:'CONFIRMED',amount:1123.5,refundNumber:'RF-749'}:checkId==='paid-check'?await (await fetch('/fixture-refund')).json():null;
+  if (refund?.status==='PENDING_CONFIRMATION' && location.search.includes('other-operator')) delete refund.attemptKey;
   const order=orders.find(o=>o.checkId===checkId);
   const restaurant={name:'Fixture Cafe',address:'Fixture Lane',currencySymbol:'₹',gstin:'FIXTURE-GSTIN',fssai:'FIXTURE-FSSAI'};
   if (url.searchParams.get('format') === 'document') return Response.json({restaurant,billNumber:c.invoiceNumber,invoiceNumber:c.invoiceNumber,invoiceDate:'2026-11-29T06:40:00Z',orderNumber:order.orderNumber,orderType:order.orderType,table:order.table,items:order.items.map(i=>({...i,unitPrice:i.price,total:i.price})),subtotal:1050,taxableAmount:1050,discount:0,taxBreakup:{cgstRate:2.5,sgstRate:2.5,cgstAmount:26.25,sgstAmount:26.25,totalTax:52.5},serviceCharge:21,grandTotal:1123.5,paymentStatus:'PAID',paymentMethod:'CASH',terms:['Thank you!'],refund});
@@ -43,7 +50,22 @@ const bundled = await build({ stdin: { contents: `import {createRoot} from 'reac
   plugin.onLoad({ filter: /^fixture$/, namespace: 'test' }, () => ({ contents: fixture }))
 } }] })
 const css = await postcss([tailwind({ base: process.cwd() })]).process(await readFile('src/app/globals.css', 'utf8'), { from: 'src/app/globals.css' })
-const server = createServer((req, res) => {
+let fixtureRefund: { key: string; value: object; confirmed: boolean } | null = null
+const server = createServer(async (req, res) => {
+  if (req.url === '/fixture-refund') {
+    res.setHeader('Content-Type', 'application/json')
+    if (req.method === 'POST') {
+      let payload = ''; for await (const chunk of req) payload += chunk
+      const body = JSON.parse(payload)
+      if ((fixtureRefund && fixtureRefund.key !== body.attemptKey) || (!fixtureRefund && body.step === 'confirm')) {
+        res.statusCode = 409; res.end(JSON.stringify({ error: 'Attempt mismatch' })); return
+      }
+      if (!fixtureRefund?.confirmed) fixtureRefund = { key: body.attemptKey, confirmed: body.step === 'confirm', value: body.step === 'confirm'
+        ? {status:'CONFIRMED',refundNumber:'RF-747',amount:1123.5}
+        : {status:'PENDING_CONFIRMATION',attemptKey:body.attemptKey,amount:1123.5} }
+    }
+    res.end(JSON.stringify(fixtureRefund?.value ?? null)); return
+  }
   if (req.url === '/ui.js') { res.setHeader('Content-Type', 'text/javascript'); res.end(bundled.outputFiles[0].text) }
   else if (req.url === '/ui.css') { res.setHeader('Content-Type', 'text/css'); res.end(css.css) }
   else { res.setHeader('Content-Type', 'text/html'); res.end('<meta charset="utf-8"><meta name="viewport" content="width=device-width"><link rel="stylesheet" href="/ui.css"><div id="root"></div><script src="/ui.js"></script>') }
@@ -144,16 +166,57 @@ try {
   await openMenu('paid')
   await click(textTarget('[role=menuitem]', 'Issue Refund'))
   await inDialog('Full refundable amount')
+  await js(`sessionStorage.setItem('drop-refund-reserve','1')`)
   await click(`document.querySelector('[role=dialog] textarea')`)
   await cdp('Input.insertText', {text:'Fixture return'})
   await click(textTarget('[role=dialog] button', 'Reserve Full Refund'))
   await inDialog('I handed the full cash amount back')
   assert.equal(await js(`window.fixtureRequests.filter(r=>r.path==='/api/bill/refund').length`), 1)
+  const original = await js(`window.fixtureRequests.find(r=>r.path==='/api/bill/refund').body.attemptKey`)
+  await closeDialog()
+  await openMenu('paid')
+  await click(textTarget('[role=menuitem]', 'Resume Refund'))
+  await inDialog('I handed the full cash amount back')
+  await cdp('Page.navigate', { url: `http://127.0.0.1:${addr.port}/?other-operator` })
+  await wait(() => js(`Boolean(document.querySelector('[data-session-card="paid-session"] button[aria-label="More session actions"]'))`))
+  const otherMenu = await openMenu('paid')
+  assert.deepEqual(otherMenu.at(-1), ['Issue Refund', true])
+  await cdp('Page.navigate', { url: `http://127.0.0.1:${addr.port}/?resumed` })
+  await wait(() => js(`Boolean(document.querySelector('[data-session-card="paid-session"] button[aria-label="More session actions"]'))`))
+  await wait(async () => {
+    const menu = await openMenu('paid')
+    if (menu.at(-1)?.[0]==='Resume Refund') return true
+    for (const type of ['keyDown','keyUp']) await cdp('Input.dispatchKeyEvent', {type,key:'Escape',code:'Escape',windowsVirtualKeyCode:27})
+    return false
+  })
+  await click(textTarget('[role=menuitem]', 'Resume Refund'))
+  await inDialog('I handed the full cash amount back')
+  // A separate authorized client sees the same server ledger, without client storage.
+  const observerTarget = await (await fetch(`http://127.0.0.1:${port}/json/new?${encodeURIComponent(`http://127.0.0.1:${addr.port}/?other-operator`)}`, {method:'PUT'})).json()
+  const observer = new WebSocket(observerTarget.webSocketDebuggerUrl)
+  await new Promise<void>((resolve,reject) => { observer.onopen = () => resolve(); observer.onerror = reject })
+  let observerId = 0
+  const observerJS = (expression: string) => new Promise<unknown>(resolve => {
+    observer.onmessage = e => { const r = JSON.parse(String(e.data)); if (r.id === observerId) resolve(r.result?.result?.value) }
+    observer.send(JSON.stringify({id:++observerId,method:'Runtime.evaluate',params:{expression,returnByValue:true}}))
+  })
+  await wait(() => observerJS(`document.querySelector('[data-session-card="paid-session"]')?.innerText.includes('Order Completed')`))
+  await cdp('Page.bringToFront')
   assert.equal(await js(`Array.from(document.querySelectorAll('[role=dialog] button')).find(x=>x.innerText.includes('Confirm Full Refund')).disabled`), true)
   await click(`document.querySelector('[role=dialog] input[type=checkbox]')`)
+  await js(`sessionStorage.setItem('drop-refund-confirm','1')`)
   await click(`Array.from(document.querySelectorAll('[role=dialog] button')).find(x=>x.innerText.includes('Confirm Full Refund'))`)
   await wait(() => js(`document.querySelector('[data-session-card="paid-session"]').innerText.includes('Refund Completed')`))
-  assert.equal(await js(`window.fixtureRequests.filter(r=>r.path==='/api/bill/refund')[0].body.attemptKey === window.fixtureRequests.filter(r=>r.path==='/api/bill/refund')[1].body.attemptKey`), true)
+  const refundWrites = await js(`window.fixtureRequests.filter(r=>r.path==='/api/bill/refund').map(r=>r.body)`)
+  assert.equal(refundWrites.length, 1)
+  assert.equal(refundWrites[0].step, 'confirm')
+  assert.equal(refundWrites[0].attemptKey, original)
+  // Foreground reconciliation must advance the observer's previously cached
+  // pending state without reopening the card or navigating the page.
+  await fetch(`http://127.0.0.1:${port}/json/activate/${observerTarget.id}`)
+  await wait(() => observerJS(`document.querySelector('[data-session-card="paid-session"]')?.innerText.includes('Refund Completed')`))
+  observer.close()
+  await cdp('Page.bringToFront')
   assert.equal(await js('document.documentElement.scrollWidth <= innerWidth'), true)
   await cdp('Page.navigate', { url: `http://127.0.0.1:${addr.port}/?restricted` })
   await wait(() => js(`document.querySelectorAll('[data-session-card]').length===4`))

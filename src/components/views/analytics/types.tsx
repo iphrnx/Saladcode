@@ -136,6 +136,10 @@ export interface AnalyticsPayload {
   avgOrder: number
   netSales?: number
   taxCollected?: number
+  restaurantRefundTotal?: number
+  netRevenueAfterRestaurantRefunds?: number
+  restaurantRefundTax?: number
+  taxAfterRestaurantRefunds?: number
   serviceChargeCollected?: number
   todaysRevenue: number
   todaysOrders: number
@@ -155,6 +159,17 @@ export interface AnalyticsPayload {
   discountsAndRefunds?: DiscountsAndRefundsSummary
   locations?: LocationOption[]
   multiLocationEnabled?: boolean
+}
+
+/** Keep the invoice basis and the return-period adjustments distinct on screen and in CSV. */
+export function restaurantRefundReportRows(data: AnalyticsPayload): ReadonlyArray<readonly [string, number]> {
+  if (typeof data.restaurantRefundTotal !== 'number' || !data.restaurantRefundTotal) return []
+  return [
+    ['Confirmed restaurant refunds', data.restaurantRefundTotal],
+    ['Revenue after confirmed restaurant refunds', data.netRevenueAfterRestaurantRefunds ?? data.totalRevenue - data.restaurantRefundTotal],
+    ['GST on returned invoices', data.restaurantRefundTax ?? 0],
+    ['GST after refund adjustments (reporting only)', data.taxAfterRestaurantRefunds ?? (data.taxCollected ?? 0) - (data.restaurantRefundTax ?? 0)],
+  ] as const
 }
 
 export const COLORS = ['#f97316', '#10b981', '#3b82f6', '#f59e0b', '#8b5cf6', '#ec4899']

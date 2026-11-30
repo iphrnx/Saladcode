@@ -111,12 +111,15 @@ export function SessionCancelDialog({ info, eligible, close, confirm }: {
   </SessionDialog>
 }
 
-export function SessionRefundDialog({ info, restaurant, issued, sessionId, close, onState }: {
+export function SessionRefundDialog({ info, restaurant, issued, sessionId, close, reconcile, onState }: {
   info: SessionInfo; restaurant: string; issued: IssuedCheck; sessionId: string; close: () => void;
-  onState: (refund: PendingRefund | ConfirmedRefund | undefined) => void
+  reconcile: () => Promise<IssuedCheck['refund']>;
+  onState: (refund: PendingRefund | ConfirmedRefund) => void
 }) {
-  const [attempt] = useState(() => issued.refund?.status === 'PENDING_CONFIRMATION' ? issued.refund.attemptKey : crypto.randomUUID())
-  const [phase, setPhase] = useState<'reserve' | 'confirm'>(issued.refund?.status === 'PENDING_CONFIRMATION' ? 'confirm' : 'reserve')
+  const [newAttempt] = useState(() => crypto.randomUUID())
+  const pending = issued.refund?.status === 'PENDING_CONFIRMATION' ? issued.refund : null
+  const attempt = pending ? pending.attemptKey : issued.refund === null ? newAttempt : undefined
+  const phase = pending ? 'confirm' : 'reserve'
   const [reason, setReason] = useState('')
   const [attested, setAttested] = useState(false)
   const [reference, setReference] = useState('')
@@ -137,16 +140,19 @@ export function SessionRefundDialog({ info, restaurant, issued, sessionId, close
       }) })
       const result = await res.json().catch(() => null)
       if (!res.ok) {
-        if (res.status === 409 || res.status >= 500) onState(undefined)
         throw new Error(result?.error || 'Could not confirm the refund attempt.')
       }
       if (result?.status === 'CONFIRMED' && typeof result.refundNumber === 'string' && result.amount === payment.amount) {
         onState(result); close()
       } else if (result?.status === 'PENDING_CONFIRMATION' && result.attemptKey === attempt && result.amount === payment.amount) {
-        onState(result); setPhase('confirm')
+        onState(result)
       } else throw new Error('The refund could not be verified.')
     } catch (err) {
-      onState(undefined)
+      const actual = await reconcile().catch(() => undefined)
+      if (actual) {
+        onState(actual)
+        if (actual.status === 'CONFIRMED') { close(); return }
+      }
       setError(`${err instanceof Error ? err.message : 'The result is uncertain.'} Do not return the money again. Retry this same attempt or reconcile the original payment record.`)
     } finally { lock.current = false; setBusy(false) }
   }
@@ -155,14 +161,14 @@ export function SessionRefundDialog({ info, restaurant, issued, sessionId, close
     <dl className="rounded-xl border text-sm"><Fact label="Original Bill">{issued.invoiceNumber}</Fact><Fact label="Paid at">{when(payment.createdAt, info.timeZone)}</Fact><Fact label="Payment Method">{payment.method === 'CASH' ? 'Cash' : payment.method === 'CARD' ? 'Card' : payment.method}</Fact></dl>
     {info.orders.filter(o => !['CANCELLED', 'REJECTED'].includes(o.status)).map(order => <Ticket key={order.id} order={order} info={info} />)}
     <dl className="rounded-xl border text-sm"><Fact label="Taxes">{cash(info.symbol, issued.totals.tax)}</Fact>{issued.totals.discount > 0 && <Fact label="Discount">{cash(info.symbol, issued.totals.discount)}</Fact>}{issued.totals.serviceCharge > 0 && <Fact label="Service Charge">{cash(info.symbol, issued.totals.serviceCharge)}</Fact>}<Fact label="Full refundable amount" className="bg-primary/8">{amount}</Fact></dl>
-    {phase === 'reserve' ? <label className="block text-sm font-medium">Refund Reason<textarea className="mt-1 w-full rounded-lg border bg-background p-2" value={reason} disabled={busy} maxLength={200} onChange={e => setReason(e.target.value)} /></label> : <div className="space-y-2 text-sm">
+    {!attempt ? <p role="status" className={banner}>{issued.refund?.status === 'CONFIRMED' ? 'This refund is already confirmed.' : 'This refund cannot be resumed here. Reconcile the original payment with the staff member who reserved it. Do not return the money again.'}</p> : phase === 'reserve' ? <label className="block text-sm font-medium">Refund Reason<textarea className="mt-1 w-full rounded-lg border bg-background p-2" value={reason} disabled={busy} maxLength={200} onChange={e => setReason(e.target.value)} /></label> : <div className="space-y-2 text-sm">
       {external && <><label className="block">Confirmed settlement reference<input className="mt-1 w-full rounded-lg border bg-background p-2" value={reference} disabled={busy} maxLength={120} onChange={e => setReference(e.target.value)} /></label>
         <label className="block">Return time (device local time)<input className="mt-1 block max-w-full rounded-lg border bg-background p-2" type="datetime-local" step={1} value={returnedAt} disabled={busy} onChange={e => setReturnedAt(e.target.value)} /></label></>}
       <label className="flex items-start gap-2"><input type="checkbox" className="mt-1" checked={attested} disabled={busy} onChange={e => setAttested(e.target.checked)} />{external ? 'I verified that the external refund has settled in full.' : 'I handed the full cash amount back to the customer.'}</label>
     </div>}
     {error && <p role="alert" className={banner}>{error}</p>}
     <div className="flex flex-wrap gap-2"><Button variant="outline" className="flex-1" disabled={busy} onClick={close}>Go Back</Button>
-      <Button variant="destructive" className="flex-1 whitespace-normal" onClick={() => void submit()} disabled={busy || !attempt || (phase === 'reserve' ? !reason.trim() : !attested || (external && (!reference.trim() || !returnedAt)))}>{phase === 'reserve' ? 'Reserve Full Refund' : `Confirm Full Refund · ${amount}`}</Button>
+      {attempt && <Button variant="destructive" className="flex-1 whitespace-normal" onClick={() => void submit()} disabled={busy || (phase === 'reserve' ? !reason.trim() : !attested || (external && (!reference.trim() || !returnedAt)))}>{phase === 'reserve' ? 'Reserve Full Refund' : `Confirm Full Refund · ${amount}`}</Button>}
     </div>
   </SessionDialog>
 }
