@@ -79,14 +79,24 @@ const server = createServer(async (req, res) => {
 await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
 const addr = server.address() as {port: number}
 const profile = await mkdtemp(join(tmpdir(), 'saladcode-orders-chrome-'))
-const chrome = spawn(process.env.CHROME_BIN || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', ['--remote-debugging-port=0', '--no-first-run', '--no-default-browser-check', ...(process.env.CHROME_HEADLESS === '1' ? ['--headless=new'] : []), `--user-data-dir=${profile}`, 'about:blank'], { stdio: 'ignore' })
+const chromeBin = process.env.CHROME_BIN || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
+const chrome = spawn(chromeBin, ['--remote-debugging-port=0', '--no-first-run', '--no-default-browser-check', ...(process.env.CHROME_HEADLESS === '1' ? ['--headless=new'] : []), `--user-data-dir=${profile}`, 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'] })
+let chromeError: Error | undefined
+let chromeStderr = ''
+chrome.on('error', error => { chromeError = error })
+chrome.stderr.on('data', chunk => { chromeStderr = (chromeStderr + String(chunk)).slice(-4000) })
 const wait = async <T>(observe: () => Promise<T | null | false | undefined>): Promise<T> => {
   for (let n = 0; n < 100; n++) { const seen = await observe(); if (seen) return seen; await new Promise(r => setTimeout(r, 100)) }
   throw new Error('Timed out waiting for browser state')
 }
 let ws: WebSocket | undefined
 try {
-  const port = await wait(async () => (await readFile(join(profile, 'DevToolsActivePort'), 'utf8').catch(() => '')).split('\n')[0])
+  const port = await wait(async () => {
+    if (chromeError || chrome.exitCode !== null || chrome.signalCode !== null) {
+      throw new Error(`Chrome exited before startup (${chromeError?.message ?? chrome.signalCode ?? chrome.exitCode})`)
+    }
+    return (await readFile(join(profile, 'DevToolsActivePort'), 'utf8').catch(() => '')).split('\n')[0]
+  }).catch(error => { throw new Error(`Could not start sandboxed Chrome (${chromeBin}): ${error.message}\n${chromeStderr}`) })
   const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json() as {type: string; webSocketDebuggerUrl: string}[]
   ws = new WebSocket(targets.find(t => t.type === 'page')!.webSocketDebuggerUrl)
   await new Promise<void>((resolve, reject) => { ws!.onopen = () => resolve(); ws!.onerror = reject })
