@@ -97,14 +97,13 @@ check(
 
 console.log("\n── 4. Scoped End Session & Close Anyway ──");
 check(
-  "Orders board renders End session only when sitting.sessionId exists",
-  ordersView.includes("canEndSession && Boolean(sitting.sessionId)"),
+  "Orders session menu does not expose manual session closure",
+  !ordersView.includes('/api/table-session/end') && !ordersView.includes('onEndSession'),
 );
 check(
-  "endSitting requires sitting.sessionId and sends sessionId on normal and Close anyway paths",
-  ordersView.includes("if (!sitting.sessionId || endingSession) return") &&
-    ordersView.includes("sessionId: sitting.sessionId") &&
-    ordersView.includes("endSitting(sitting, true)"),
+  "Orders displays closure from the actual session status, not bill settlement",
+  ordersView.includes("const state: 'Active' | 'Ended' = sitting?.status === 'ENDED' ? 'Ended' : 'Active'") &&
+    ordersView.includes("sitting.sessionStatus === 'ENDED'"),
 );
 check(
   "table-session/end requires sessionId, verifies tenant ownership, and checks tableId match",

@@ -26,10 +26,30 @@ jobs:
       - run: npm run typecheck && npm run lint && npm audit --omit=dev
       - name: Run offline regressions
         run: |
-          for suite in pr16-findings-offline table-activation-offline granular-rbac-offline realtime-privacy-offline order-queue-offline invoices-offline emails-offline analytics-range-offline; do
+          for suite in pr16-findings-offline table-activation-offline granular-rbac-offline realtime-privacy-offline order-queue-offline invoices-offline emails-offline analytics-range-offline independent-diner-sessions-offline; do
             ./node_modules/.bin/tsx "scripts/test-${suite}.mts" || exit 1
           done
       - run: npm run build
+  orders-browser:
+    # Use the runner's sandboxed Chrome, without Ubuntu 24's additional userns restrictions.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    env:
+      CHROME_HEADLESS: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - name: Run Orders browser regressions
+        run: |
+          export CHROME_BIN="$(command -v google-chrome)"
+          test -x "$CHROME_BIN"
+          "$CHROME_BIN" --version
+          ./node_modules/.bin/tsx scripts/test-ordercard-responsive-regressions.mts
+          ./node_modules/.bin/tsx scripts/test-orders-redesign-browser.mts
   migration-rehearsal:
     runs-on: ubuntu-latest
     timeout-minutes: 15

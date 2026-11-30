@@ -10,8 +10,8 @@ export interface BillSummaryProps {
   tax?: number
   cgst?: number
   sgst?: number
-  cgstRate?: number
-  sgstRate?: number
+  cgstRate?: number | null
+  sgstRate?: number | null
   taxRate?: number
   serviceCharge?: number
   serviceRate?: number
@@ -110,8 +110,8 @@ export function BillSummary({
         {discount > 0 && (
           <Row label="Discount" value={`−${money(discount)}`} />
         )}
-        <Row label={`CGST (${fmtPct(cgstRate)}%)`} value={money(effectiveCgst)} />
-        <Row label={`SGST (${fmtPct(sgstRate)}%)`} value={money(effectiveSgst)} />
+        <Row label={cgstRate == null ? 'CGST' : `CGST (${fmtPct(cgstRate)}%)`} value={money(effectiveCgst)} />
+        <Row label={sgstRate == null ? 'SGST' : `SGST (${fmtPct(sgstRate)}%)`} value={money(effectiveSgst)} />
         {serviceCharge > 0 && (
           <Row
             label={`Service Charge (${effectiveServiceRate ? `${effectiveServiceRate}%` : '2%'})`}

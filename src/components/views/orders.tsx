@@ -3,6 +3,8 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useApp, type CheckSummary, type Order, type OrderItem } from '@/components/app/data-context'
 import { reconcileOrderExpansion, toggleOrderExpansion, type OrderExpansion } from './order-expansion'
+import { canStartSessionRefund, mergeIssuedCheck, sessionFinancialState, type IssuedCheck } from './orders-session-state'
+import { SessionDetailsDialog, SessionCancelDialog, SessionRefundDialog } from './orders-session-dialogs'
 import { cn } from '@/lib/utils'
 import { useT } from '@/lib/i18n'
 import { canCollectEndedCheck, completedOrderForSettlementRetry, sittingBillAmounts } from '@/lib/sitting-bill'
@@ -23,6 +25,7 @@ import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import {
@@ -151,6 +154,9 @@ type Sitting = {
   startedAt: string
   endedAt: string | null
   state: 'Active' | 'Ended'
+  sessionStatus?: string
+  historicalTotal: number
+  discount: number
   /** Distinct lines on the bill. */
   itemCount: number
   /** Sum of those lines' quantities. */
@@ -247,6 +253,11 @@ export function OrdersView() {
   const [payOrder, setPayOrder] = useState<Order | null>(null)
   const [viewOrder, setViewOrder] = useState<Order | null>(null)
   const [addItemsOrder, setAddItemsOrder] = useState<Order | null>(null)
+  const [addItemsSittingKey, setAddItemsSittingKey] = useState<string | null>(null)
+  const [readSittingKey, setReadSittingKey] = useState<string | null>(null)
+  const [cancelSittingKey, setCancelSittingKey] = useState<string | null>(null)
+  const [refundSittingKey, setRefundSittingKey] = useState<string | null>(null)
+  const [issuedBills, setIssuedBills] = useState<Record<string, IssuedCheck>>({})
   /**
    * The payment modal, opened by Complete & Pay.
    */
@@ -272,8 +283,9 @@ export function OrdersView() {
     orderId: string | null
     table: { name: string; seats: number; area: string } | null
     autoPrint: boolean
+    variant?: 'bill' | 'receipt' | 'refund'
+    sessionTitle?: string
   } | null>(null)
-  const [endingSession, setEndingSession] = useState<string | null>(null)
   /**
    * The clock the durations and relative date labels read.
    *
@@ -314,13 +326,16 @@ export function OrdersView() {
     (r) => r.toLowerCase() === userRole?.toLowerCase()
   )
   const canEditOrders = hasEffectivePermission(perms, 'orders.edit')
-  const canAddItems = isOwnerManagerOrCashier && (userRole?.toLowerCase() === 'owner' || canEditOrders)
   const canPrepare = hasEffectivePermission(perms, 'orders.prepare')
   const canReady = hasEffectivePermission(perms, 'orders.ready')
   const canServe = hasEffectivePermission(perms, 'orders.serve')
   const canComplete = hasEffectivePermission(perms, 'orders.complete')
   const canCollectPay = hasEffectivePermission(perms, 'payments.collect')
   const canCancel = hasEffectivePermission(perms, 'orders.cancel')
+  const canCancelSittingOrder = canCancel || canEditOrders
+  const canReadOrders = hasEffectivePermission(perms, 'orders.view')
+  const canCreateSessionOrder = hasEffectivePermission(perms, 'orders.create')
+  const canRefund = hasEffectivePermission(perms, 'payments.refund')
   // Accepting or refusing a held order is a floor decision: nothing was cooked
   // and nothing was charged, so it needs the floor key, not `orders.cancel`.
   const canAcceptHeld = hasEffectivePermission(perms, 'table-sessions.manage')
@@ -399,7 +414,7 @@ export function OrdersView() {
       const checkId = rows.find((o) => o.checkId)?.checkId ?? null
       const check = checkId ? checks[checkId] : undefined
       const onTheBill = rows.filter(
-        (o) => !['CANCELLED', 'PENDING_ACTIVATION'].includes(o.status),
+        (o) => !['CANCELLED', 'PENDING_ACTIVATION', 'REJECTED'].includes(o.status),
       )
       /**
        * Whether the server's check for this sitting is only this sitting.
@@ -411,7 +426,7 @@ export function OrdersView() {
        * own total, and must not claim to know how much of the shared money was
        * paid for it.
        */
-      const { isSettledCheck, sharedBill, total, paid, due } = sittingBillAmounts(check, sessionId, onTheBill)
+      const { sharedBill, total, paid, due } = sittingBillAmounts(check, sessionId, onTheBill)
       // Pre-tax and tax, from the same source as the total.
       const localSubtotal = +onTheBill
         .reduce((n, o) => n + o.itemsTotal - o.discount, 0)
@@ -431,17 +446,8 @@ export function OrdersView() {
       const allOrdersCompleted = rows.every((o) => ['COMPLETED', 'CANCELLED'].includes(o.status))
       const allOrdersPaid = rows.every((o) => o.paymentStatus === 'PAID')
 
-      // A sitting with a row is Active or Ended because the server says so. One
-      // without a row (an order written before sessions existed, or a takeaway)
-      // is open while any of its orders is, which is all that can be said.
-      // Sittings in PENDING (e.g. awaiting activation) are active, not ended.
-      const state: 'Active' | 'Ended' = sitting
-        ? (sitting.status === 'ENDED' || Boolean(sitting.endedAt) || (isSettledCheck && allOrdersCompleted))
-          ? 'Ended'
-          : 'Active'
-        : allOrdersCompleted
-          ? 'Ended'
-          : 'Active'
+      // Neither a paid check nor a completed order establishes session closure.
+      const state: 'Active' | 'Ended' = sitting?.status === 'ENDED' ? 'Ended' : 'Active'
       // When it ended. The server's `ended_at` is the truth; without it the last
       // order's own timestamps are the closest honest answer, and a live sitting
       // has no end at all. Without this an ended card kept counting up.
@@ -486,6 +492,9 @@ export function OrdersView() {
         startedAt: sitting?.startedAt ?? rows[0].createdAt,
         endedAt,
         state,
+        sessionStatus: sitting?.status,
+        historicalTotal: rows.reduce((n, o) => n + o.total, 0),
+        discount: onTheBill.reduce((n, o) => n + o.discount, 0),
         itemCount: onTheBill.reduce((n, o) => n + o.items.length, 0),
         qtyCount: onTheBill.reduce(
           (n, o) => n + o.items.reduce((q, it) => q + it.quantity, 0),
@@ -519,23 +528,11 @@ export function OrdersView() {
       })
     }
 
-    // Label concurrent active sessions on the same table (e.g. Diner 1, Diner 2)
-    const tableSittingCounts = new Map<string, number>()
-    for (const s of out) {
-      if (s.tableId && s.state === 'Active') {
-        tableSittingCounts.set(s.tableId, (tableSittingCounts.get(s.tableId) ?? 0) + 1)
-      }
-    }
-
-    const tableSessionIndices = new Map<string, number>()
-    const multiSittingTables = out
-      .filter((s) => s.tableId && s.state === 'Active' && (tableSittingCounts.get(s.tableId) ?? 0) > 1)
-      .sort((a, b) => new Date(a.startedAt).getTime() - new Date(b.startedAt).getTime())
-
-    for (const s of multiSittingTables) {
-      const idx = (tableSessionIndices.get(s.tableId!) ?? 0) + 1
-      tableSessionIndices.set(s.tableId!, idx)
-      s.sessionLabel = s.latest.customerName ? `Diner: ${s.latest.customerName}` : `Diner ${idx}`
+    // A display reference based on the persisted sitting ID survives closure,
+    // refresh, date filters and another diner arriving/leaving this table.
+    for (const s of out) if (s.orderType === 'DINE_IN' && s.sessionId) {
+      const named = s.orders.find((order) => order.customerName?.trim())?.customerName?.trim()
+      s.sessionLabel = named ? `Diner: ${named}` : `Diner ${s.sessionId.slice(0, 6).toUpperCase()}`
     }
 
     return out
@@ -632,6 +629,55 @@ export function OrdersView() {
       )
   }, [sittings, statusFilter, typeFilter, search])
 
+  const issuedIds = filtered.filter(s => s.checkId && !s.sharedBill && checks[s.checkId]?.status === 'PAID' && checks[s.checkId]?.invoiceNumber)
+    .map(s => s.checkId).join(',')
+  const readIssued = useCallback(async (checkId: string, signal?: AbortSignal) => {
+    const res = await edgeFetch(`/api/bill/check?checkId=${encodeURIComponent(checkId)}`, { signal, cache: 'no-store' })
+    if (!res.ok) return null
+    const bill = await res.json() as IssuedCheck
+    if (bill.checkId !== checkId || bill.status !== 'PAID' || !bill.invoiceNumber) return null
+    return bill
+  }, [])
+  useEffect(() => {
+    if (!issuedIds || !canReadOrders) return
+    const cancellation = new AbortController()
+    const ids = issuedIds.split(',')
+    let loading = false
+    const load = async () => {
+      if (loading) return
+      loading = true
+      try { for (let i = 0; i < ids.length && !cancellation.signal.aborted; i += 4) {
+        const batch = await Promise.all(ids.slice(i, i + 4).map(async id => [id, await readIssued(id, cancellation.signal).catch(() => null)] as const))
+        if (cancellation.signal.aborted) break
+        setIssuedBills(prev => {
+          const next = { ...prev }
+          for (const [id, bill] of batch) if (bill) next[id] = mergeIssuedCheck(prev[id], bill)
+          return next
+        })
+      } } finally { loading = false }
+    }
+    const refreshIssued = () => { if (!document.hidden) void load() }
+    refreshIssued()
+    window.addEventListener('focus', refreshIssued)
+    document.addEventListener('visibilitychange', refreshIssued)
+    const timer = window.setInterval(refreshIssued, 20_000)
+    return () => { cancellation.abort(); window.clearInterval(timer); window.removeEventListener('focus', refreshIssued); document.removeEventListener('visibilitychange', refreshIssued) }
+  }, [issuedIds, canReadOrders, readIssued, tenant?.id])
+
+  const sessionFor = (key: string | null) => sittings.find(s => s.key === key)
+  const readSitting = sessionFor(readSittingKey)
+  const cancelSitting = sessionFor(cancelSittingKey)
+  const refundSitting = sessionFor(refundSittingKey)
+  const addSitting = sessionFor(addItemsSittingKey)
+  const issuedFor = (s: Sitting) => !s.sharedBill && s.checkId ? issuedBills[s.checkId] : undefined
+  const openIssuedDoc = (s: Sitting, variant: 'bill' | 'receipt' | 'refund') => {
+    if (!canReadOrders || !issuedFor(s)) return
+    setBillDoc({ checkId: s.checkId, orderId: s.latest.id, table: null, autoPrint: false, variant, sessionTitle: sittingTitle(s) })
+  }
+  const sessionInfo = (s: Sitting) => ({ title: sittingTitle(s), area: s.area,
+    startedAt: s.startedAt, typeLabel: ORDER_TYPE_LABEL[s.orderType] ?? s.orderType, status: s.sessionStatus,
+    itemCount: sittingCounts(s).items, orders: s.orders, symbol: cs, timeZone: restaurantTimeZone })
+
   /**
    * The board a role gets.
    *
@@ -644,13 +690,12 @@ export function OrdersView() {
    * one ticket, and both need every line of that order in front of them. They
    * keep the per-order card, which never hides an item behind an expander.
    */
-  const sittingBoard = canComplete || canCollectPay
+  const sittingBoard = isOwnerManagerOrCashier || canComplete || canCollectPay || canRefund
   const isEndedOrder = (id?: string) => Boolean(id && sittings.some((sitting) =>
     sitting.state === 'Ended' && sitting.orders.some((order) => order.id === id),
   ))
   const detailReadOnly = sittingBoard && isEndedOrder(detailOrder?.id)
   const collectingEndedCheck = paySitting?.state === 'Ended' && Boolean(paySitting.checkId && paySitting.sessionId)
-  const paySittingEnded = Boolean(paySitting && sittings.some((s) => s.key === paySitting.key && s.state === 'Ended'))
   const billSitting = billDoc ? sittings.find((s) => s.state === 'Ended' && s.checkId === billDoc.checkId &&
     s.orders.some((o) => o.id === billDoc.orderId)) : undefined
   const billCheck = billSitting?.checkId ? checks[billSitting.checkId] : undefined
@@ -896,71 +941,6 @@ export function OrdersView() {
     setPaymentMethod('CASH')
   }
 
-  /**
-   * Close a sitting from the board.
-   *
-   * The server refuses to close a table that still owes money or still has food
-   * on the pass, and answers 409 with what is outstanding — the same refusal the
-   * floor board gets. "Close anyway" is a second, explicit click, never the
-   * default, and it is the only path that passes `force`.
-   *
-   * Named by session id as well as table: two sittings can share a table, and
-   * ending by table alone would close the other party's sitting too.
-   */
-  const endSitting = async (sitting: Sitting, force = false) => {
-    if (!sitting.sessionId || endingSession) return
-    const targetKey = sitting.sessionId
-    setEndingSession(targetKey)
-    try {
-      const res = await edgeFetch('/api/table-session/end', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', 'x-tenant-id': tenant!.id },
-        body: JSON.stringify({
-          ...(sitting.tableId ? { tableId: sitting.tableId } : {}),
-          sessionId: sitting.sessionId,
-          force,
-        }),
-      })
-      if (res.status === 409) {
-        const body = await res.json().catch(() => null)
-        if (body?.code === 'outstanding') {
-          toast.error(body.error, {
-            duration: 8000,
-            action: { label: 'Close anyway', onClick: () => void endSitting(sitting, true) },
-          })
-          return
-        }
-      }
-      await failIfNotOk(res, 'the table session')
-      toast.success(`Session ended${sitting.tableName ? ` for ${sitting.tableName}` : ''}`)
-
-      if (data?.settings?.auto_bill_print === 'true') {
-        setBillDoc({
-          checkId: sitting.checkId,
-          orderId: sitting.latest.id,
-          table: sitting.tableName
-            ? {
-              name: sitting.tableName,
-              seats: sitting.seats ?? 0,
-              area: sitting.area ?? '',
-            }
-            : sitting.tableId
-              ? {
-                name: 'Table',
-                seats: sitting.seats ?? 0,
-                area: sitting.area ?? '',
-              }
-              : null,
-          autoPrint: true,
-        })
-      }
-    } catch (e) {
-      handleAction(e, 'the table session')
-    } finally {
-      setEndingSession(null)
-    }
-  }
-
   const activeCount = orders.filter((o) =>
     ['PENDING', 'PREPARING', 'READY', 'SERVED'].includes(o.status)
   ).length
@@ -1107,16 +1087,28 @@ export function OrdersView() {
                 now={now}
                 canComplete={canComplete}
                 canCollectPay={canCollectPay}
-                canEndSession={hasEffectivePermission(perms, 'table-sessions.manage')}
-                canAddItems={canAddItems}
-                onAddItems={(order) => setAddItemsOrder(order)}
-                ending={Boolean(sitting.tableId && endingSession && (sitting.sessionId ? endingSession === sitting.sessionId : endingSession === sitting.tableId))}
-                onView={(order) => setViewOrder(order)}
-                onOpenOrder={(order) => openOrderDetail(order)}
-                onOpenOrders={(target) => {
-                  setFocusOrderId(null)
-                  openSitting(target)
+                issued={canReadOrders ? issuedFor(sitting) : undefined}
+                canRead={canReadOrders}
+                canAddItems={canCreateSessionOrder}
+                canCancel={canCancelSittingOrder}
+                canRefund={canRefund && canReadOrders}
+                paymentBusy={Boolean(busy || payOrder || paySitting || cancellingId || refundSittingKey)}
+                onAddItems={() => { setAddItemsSittingKey(sitting.key); setAddItemsOrder(sitting.latest) }}
+                onView={() => setReadSittingKey(sitting.key)}
+                onCancel={() => setCancelSittingKey(sitting.key)}
+                onRefund={async () => {
+                  if (!canRefund || !sitting.checkId) return
+                  const bill = await readIssued(sitting.checkId).catch(() => null)
+                  const checkId = sitting.checkId
+                  if (bill) setIssuedBills(prev => ({ ...prev, [checkId]: mergeIssuedCheck(prev[checkId], bill) }))
+                  if (bill && canStartSessionRefund(bill, independentEnded(sitting))) setRefundSittingKey(sitting.key)
+                  else toast.error('This payment is not available for a full refund.')
                 }}
+                onOpenOrder={() => setReadSittingKey(sitting.key)}
+                onWorkOrder={(order) => openOrderDetail(order)}
+                canWorkOrder={(order) => order.status === 'PENDING_ACTIVATION' ? canAcceptHeld :
+                  order.status === 'PENDING' ? canPrepare : order.status === 'PREPARING' ? canReady : order.status === 'READY' && canServe}
+                onOpenOrders={openSitting}
                 onCompletePay={(target) => {
                   const elig = getSittingPaymentEligibility(target, {
                     check: target.checkId ? checks[target.checkId] : undefined,
@@ -1129,28 +1121,8 @@ export function OrdersView() {
                   }
                   setPaySitting(target)
                 }}
-                onBill={(target, autoPrint) =>
-                  setBillDoc({
-                    checkId: target.checkId,
-                    orderId: target.latest.id,
-                    table: target.tableName
-                      ? {
-                        name: target.tableName,
-                        seats: target.seats ?? 0,
-                        area: target.area ?? '',
-                      }
-                      : target.tableId
-                        ? {
-                          name: 'Table',
-                          seats: target.seats ?? 0,
-                          area: target.area ?? '',
-                        }
-                        : null,
-                    autoPrint,
-                  })
-                }
-                onEndSession={(target) => void endSitting(target)}
-                settlementRetryOrder={canComplete && sitting.state === 'Active'
+                onBill={(target, variant) => openIssuedDoc(target, variant)}
+                settlementRetryOrder={canComplete
                   ? completedOrderForSettlementRetry(
                     sitting.sessionId, sitting.sessionId ? tableSessions[sitting.sessionId]?.status : undefined,
                     sitting.checkId ? checks[sitting.checkId]?.status : undefined, sitting.orders,
@@ -1539,17 +1511,41 @@ export function OrdersView() {
         </DialogContent>
       </Dialog>
 
-      {/* Add Items Modal (Takeaway & Delivery only) */}
+      {readSitting && canReadOrders && <SessionDetailsDialog
+        info={sessionInfo(readSitting)} financial={sessionFinancialState(readSitting, issuedFor(readSitting))}
+        amounts={{ subtotal: issuedFor(readSitting)?.totals.subtotal ?? readSitting.subtotal + readSitting.discount,
+          discount: issuedFor(readSitting)?.totals.discount ?? readSitting.discount, tax: readSitting.tax, service: readSitting.service }}
+        close={() => setReadSittingKey(null)}
+        refundReceipt={issuedFor(readSitting)?.refund?.status === 'CONFIRMED' ? () => {
+          setReadSittingKey(null); openIssuedDoc(readSitting, 'refund')
+        } : undefined}
+      />}
+      {cancelSitting && canCancelSittingOrder && <SessionCancelDialog info={sessionInfo(cancelSitting)} eligible={cancellableSessionOrders(cancelSitting)}
+        close={() => setCancelSittingKey(null)} confirm={async (order, reason) => {
+          if (!cancellableSessionOrders(cancelSitting).some(o => o.id === order.id)) throw new Error('Order is no longer eligible')
+          await handleCancelOrder(order, reason); void refresh()
+        }} />}
+      {refundSitting?.sessionId && canRefund && canReadOrders && issuedFor(refundSitting) && <SessionRefundDialog key={refundSitting.sessionId}
+        info={sessionInfo(refundSitting)} restaurant={tenant.name} sessionId={refundSitting.sessionId} issued={issuedFor(refundSitting)!}
+        close={() => setRefundSittingKey(null)} reconcile={async () => {
+          const bill = await readIssued(refundSitting.checkId!).catch(() => null)
+          return bill?.refund
+        }} onState={refund => {
+          const id = refundSitting.checkId!
+          setIssuedBills(prev => prev[id] ? { ...prev, [id]: mergeIssuedCheck(prev[id], { ...prev[id], refund }) } : prev)
+        }} />}
       <AddItemsModal
-        open={Boolean(addItemsOrder) && !isEndedOrder(addItemsOrder?.id)}
-        onOpenChange={(open) => !open && setAddItemsOrder(null)}
+        open={Boolean(addItemsOrder) && (addItemsSittingKey ? Boolean(canCreateSessionOrder && addSitting && acceptsSessionOrders(addSitting)) : !isEndedOrder(addItemsOrder?.id))}
+        onOpenChange={(open) => { if (!open) { setAddItemsOrder(null); setAddItemsSittingKey(null) } }}
         order={addItemsOrder}
+        session={addSitting?.sessionId ? { id: addSitting.sessionId, title: sittingTitle(addSitting), context: addSitting.area ?? undefined } : undefined}
         currencySymbol={cs}
         menuItems={data?.menuItems ?? []}
         categories={data?.categories ?? []}
         tenantId={tenant.id}
         onSuccess={(updatedOrder) => {
           addOrUpdateOrder(updatedOrder, false, { force: true })
+          void refresh()
         }}
       />
 
@@ -1744,13 +1740,11 @@ export function OrdersView() {
         sessionId={paySitting?.sessionId ?? null}
         sittingKey={paySitting?.key ?? null}
         tableName={
-          paySitting?.tableName
-            ? (paySitting.sessionLabel ? `${paySitting.tableName} · ${paySitting.sessionLabel}` : paySitting.tableName)
-            : null
+          paySitting ? sittingTitle(paySitting) : null
         }
         tableHint={
           paySitting
-            ? [paySitting.area || 'Main Hall', ORDER_TYPE_LABEL[paySitting.orderType] ?? paySitting.orderType]
+            ? [paySitting.area, ORDER_TYPE_LABEL[paySitting.orderType] ?? paySitting.orderType]
               .filter(Boolean)
               .join(' · ')
             : undefined
@@ -1759,24 +1753,22 @@ export function OrdersView() {
         startedAt={paySitting?.startedAt ?? null}
         canCollectPayment={canCollectPay}
         endedCheckOnly={collectingEndedCheck}
-        open={canCollectPay && paySitting !== null && (!paySittingEnded || collectingEndedCheck)}
+        open={canCollectPay && paySitting !== null}
         onOpenChange={(v) => !v && setPaySitting(null)}
         onPaid={handlePaid}
-        onViewBill={(originKey) => {
+        sessionClosureConfirmed={!paySitting?.sessionId || tableSessions[paySitting.sessionId]?.status === 'ENDED'}
+        onViewBill={canReadOrders ? async (originKey) => {
           const target = paySitting
           if (!target && !originKey) return
-          setPaySitting(null)
           const keyToFind = originKey ?? target?.key
           const fresh = sittings.find((s) => s.key === keyToFind)
           const chosen = fresh ?? target
-          if (!chosen) return
-          openSitting(
-            chosen.state === 'Ended'
-              ? chosen
-              : { ...chosen, state: 'Ended', paidOff: true, endedAt: chosen.endedAt ?? new Date().toISOString() },
-            'bill',
-          )
-        }}
+          if (!chosen?.checkId || chosen.sharedBill) return
+          const issued = await readIssued(chosen.checkId).catch(() => null)
+          if (!issued) { toast.error('The issued invoice is not available yet.'); return }
+          setPaySitting(null)
+          setBillDoc({ checkId: chosen.checkId, orderId: chosen.latest.id, table: null, autoPrint: false, variant: 'bill', sessionTitle: sittingTitle(chosen) })
+        } : undefined}
         onViewSession={(originKey) => {
           // "Session Details" is the sitting's own order book, the one its card
           // opens — not the printable bill. The fresher copy from the board is
@@ -1790,22 +1782,20 @@ export function OrdersView() {
           const fresh = sittings.find((s) => s.key === keyToFind)
           const chosen = fresh ?? target
           if (!chosen) return
-          openSitting(
-            chosen.state === 'Ended'
-              ? chosen
-              : { ...chosen, state: 'Ended', paidOff: true, endedAt: chosen.endedAt ?? new Date().toISOString() },
-            'orders',
-          )
+          if (canReadOrders) setReadSittingKey(chosen.key)
         }}
       />
 
       {/* The printable bill for one sitting — by check id, so it can only ever
           be the bill of the card that was pressed. */}
       <BillDialog
+        key={billDoc ? `${billDoc.checkId ?? billDoc.orderId}:${billDoc.variant ?? 'legacy'}` : 'closed'}
         orderId={billDoc?.orderId ?? null}
         checkId={billDoc?.checkId ?? null}
         tableHint={billDoc?.table ?? null}
         autoPrint={billDoc?.autoPrint ?? false}
+        variant={billDoc?.variant}
+        sessionTitle={billDoc?.sessionTitle}
         staffActions={(canCollectBill || billRecoveryOrder) ? <>
           {billRecoveryOrder && <Button type="button" size="sm" variant="outline" disabled={Boolean(busy)} onClick={() => void updateStatus(billRecoveryOrder, 'COMPLETED')}>
             Retry settlement
@@ -1868,10 +1858,10 @@ function getSittingPaymentEligibility(
         : ((sitting.tableId && sitting.checkId) || (!sitting.checkId && sitting.latest.status !== 'COMPLETED')),
   )
   const eligible =
-    (active || isEndedUnsettledCheck) &&
+    ((active && sitting.sessionStatus === 'ACTIVE') || isEndedUnsettledCheck) &&
     hasPayPerm &&
     allSessionOrdersServed &&
-    !paidOff &&
+    !paidOff && !sitting.sharedBill &&
     !isVoidedCheck &&
     hasBill &&
     hasTarget
@@ -2253,6 +2243,33 @@ function OrderCard({
  * the totals and the actions stay, because a cashier who has collapsed a card
  * still needs to take its money.
  */
+function sittingTitle(s: Sitting) {
+  if (s.orderType === 'DINE_IN' && s.tableName) return [s.tableName, s.sessionLabel].filter(Boolean).join(' · ')
+  return s.latest.customerName ? `${ORDER_TYPE_LABEL[s.orderType] ?? s.orderType} · ${s.latest.customerName}` : `Order #${s.latest.orderNumber}`
+}
+
+function sittingCounts(s: Sitting) {
+  const shown = s.state === 'Ended' || s.orders.every(o => o.status === 'CANCELLED') ? s.orders : s.orders.filter(o => o.status !== 'CANCELLED')
+  return { orders: shown.length, items: s.state === 'Ended' || s.orders.every(o => o.status === 'CANCELLED')
+    ? shown.reduce((n, o) => n + o.items.reduce((q, i) => q + i.quantity, 0), 0) : s.qtyCount }
+}
+
+function acceptsSessionOrders(s: Sitting) {
+  return Boolean(s.sessionStatus === 'ACTIVE' && s.sessionId && s.checkId && !s.sharedBill && !s.paidOff &&
+    (s.orderType !== 'DINE_IN' || s.latest.tableId) &&
+    s.orders.some(o => ['PENDING', 'PREPARING', 'READY', 'SERVED'].includes(o.status)))
+}
+
+function cancellableSessionOrders(s: Sitting) {
+  if (s.sessionStatus !== 'ACTIVE' || s.paidOff) return []
+  return s.orders.filter(o => ['PENDING', 'PREPARING', 'READY'].includes(o.status) && o.paymentStatus?.toUpperCase() !== 'PAID')
+}
+
+function independentEnded(s: Sitting) {
+  return s.sessionStatus === 'ENDED' && Boolean(s.sessionId) && !s.sharedBill && s.served > 0 &&
+    s.orders.every(o => ['SERVED', 'COMPLETED', 'CANCELLED', 'REJECTED'].includes(o.status) && o.paymentStatus?.toUpperCase() !== 'REFUNDED')
+}
+
 function SittingCard({
   sitting,
   check,
@@ -2263,15 +2280,21 @@ function SittingCard({
   now,
   canComplete,
   canCollectPay,
-  canEndSession,
+  issued,
+  canRead,
   canAddItems,
-  ending,
+  canCancel,
+  canRefund,
+  paymentBusy,
   onView,
+  onCancel,
+  onRefund,
   onOpenOrders,
   onOpenOrder,
+  onWorkOrder,
+  canWorkOrder,
   onCompletePay,
   onBill,
-  onEndSession,
   onPay,
   onAddItems,
   settlementRetryOrder,
@@ -2287,25 +2310,29 @@ function SittingCard({
   now: number
   canComplete: boolean
   canCollectPay: boolean
-  canEndSession: boolean
-  canAddItems?: boolean
-  ending: boolean
-  onView: (order: Order) => void
+  issued?: IssuedCheck
+  canRead: boolean
+  canAddItems: boolean
+  canCancel: boolean
+  canRefund: boolean
+  paymentBusy: boolean
+  onView: () => void
+  onCancel: () => void
+  onRefund: () => void
   onOpenOrders: (sitting: Sitting) => void
   onOpenOrder: (order: Order) => void
+  onWorkOrder: (order: Order) => void
+  canWorkOrder: (order: Order) => boolean
   onCompletePay: (sitting: Sitting) => void
-  onBill: (sitting: Sitting, autoPrint: boolean) => void
-  onEndSession: (sitting: Sitting) => void
+  onBill: (sitting: Sitting, variant: 'bill' | 'receipt') => void
   onPay: (order: Order) => void
-  onAddItems?: (order: Order) => void
+  onAddItems: () => void
   settlementRetryOrder?: Order
   onRetrySettlement: (order: Order) => void
   retryingSettlement?: boolean
 }) {
-  const active = sitting.state === 'Active'
-  const isTakeawayOrDelivery = sitting.orderType === 'TAKEAWAY' || sitting.orderType === 'DELIVERY'
-  const isPaid = sitting.latest.paymentStatus?.toUpperCase() === 'PAID'
-  const canAddToThisOrder = isTakeawayOrDelivery && active && sitting.latest.status !== 'COMPLETED' && sitting.latest.status !== 'CANCELLED' && !isPaid
+  const active = sitting.sessionStatus === 'ACTIVE'
+  const ended = sitting.sessionStatus === 'ENDED'
   const hasPayPerm = canComplete && canCollectPay
   const onlyPendingActivation = sitting.orders.every((order) => order.status === 'PENDING_ACTIVATION')
   const eligibility = getSittingPaymentEligibility(sitting, {
@@ -2313,15 +2340,14 @@ function SittingCard({
     checkAllServed: checkCanSettle,
     hasPayPerm,
   })
-  const awaiting = eligibility.awaiting
-  const canPay = active && eligibility.eligible
+  const canPay = active && eligibility.eligible && !paymentBusy
 
   // The parent keys each card by session ID, so another sitting cannot reuse this state.
   const [expansion, setExpansion] = useState<OrderExpansion | null>(null)
   const currentExpansion = reconcileOrderExpansion(expansion, sitting.orders)
   if (currentExpansion !== expansion) setExpansion(currentExpansion)
 
-  const validOrders = sitting.orders.filter((order) => order.status !== 'CANCELLED')
+  const validOrders = sitting.orders.filter((order) => !['CANCELLED', 'REJECTED'].includes(order.status))
   const toServe = validOrders.filter((order) => ['PENDING', 'PREPARING', 'READY'].includes(order.status))
   // Serving advances the whole ticket, so its unserved quantity follows the ticket state.
   const remainingQty = toServe.reduce(
@@ -2329,12 +2355,8 @@ function SittingCard({
       .reduce((quantity, item) => quantity + item.quantity, 0),
     0,
   )
-  const cancelled = validOrders.length === 0
-  const endedMethods = [...new Set(sitting.orders.filter((o) => o.paymentStatus === 'PAID' && o.paymentMethod)
-    .map((o) => formatPaymentMethod(o.paymentMethod)))].sort()
-  const paymentLabel = sitting.paid === null ? 'Payment allocation unknown'
-    : sitting.paid > 0 ? (endedMethods.length ? endedMethods.join(' / ') : 'Payment method unknown')
-      : cancelled ? 'Cancelled' : 'No payment recorded'
+  const billTotal = sitting.total
+  const financial = sessionFinancialState({ ...sitting, total: billTotal }, issued)
   const servingLabel = onlyPendingActivation ? 'Awaiting Acceptance'
     : validOrders.length === 0 ? 'No Items to Serve'
       : validOrders.every((order) => order.status === 'PREPARING') ? 'All Items Preparing'
@@ -2342,16 +2364,8 @@ function SittingCard({
           : sitting.allServed ? 'All Served'
             : 'Awaiting Acceptance'
   const paymentReason = eligibility.reason
-  const billTotal = sitting.total
-  const billPaid = sitting.paid
-  const billDue = sitting.due
-  const shownOrderCount = active ? validOrders.length : sitting.orders.length
-  const shownItemCount = active ? sitting.qtyCount : sitting.orders.reduce((n, order) => n + order.items.reduce((qty, item) => qty + item.quantity, 0), 0)
-  const cardName = sitting.tableName
-    ? (sitting.sessionLabel ? `${sitting.tableName} · ${sitting.sessionLabel}` : sitting.tableName)
-    : (sitting.latest.customerName
-      ? `${ORDER_TYPE_LABEL[sitting.orderType] ?? sitting.orderType} · ${sitting.latest.customerName}`
-      : `Order #${sitting.latest.orderNumber}`)
+  const { orders: shownOrderCount, items: shownItemCount } = sittingCounts(sitting)
+  const cardName = sittingTitle(sitting)
   const sessionStats = [
     {
       icon: ClipboardCheck,
@@ -2395,7 +2409,7 @@ function SittingCard({
       <div className="flex min-h-11 items-start justify-between gap-1.5">
         <div className="flex min-w-0 flex-1 items-center gap-2">
           <span className="grid size-9 shrink-0 place-items-center rounded-xl bg-orange-100/85 text-orange-800 dark:bg-orange-400/15 dark:text-orange-300 @[20rem]/session:size-10">
-            {sitting.tableName ? (
+            {sitting.orderType === 'DINE_IN' && sitting.tableName ? (
               <Table2 aria-hidden className="size-5 stroke-[2.2]" />
             ) : sitting.orderType === 'DELIVERY' ? (
               <Truck aria-hidden className="size-5 stroke-[2.2]" />
@@ -2408,7 +2422,7 @@ function SittingCard({
               {cardName}
             </h3>
             <p className="mt-1 text-[11px] font-medium leading-snug text-muted-foreground [overflow-wrap:anywhere]">
-              {sitting.tableName
+              {sitting.orderType === 'DINE_IN' && sitting.tableName
                 ? [sitting.area, sitting.seats ? `${sitting.seats} Seats` : null].filter(Boolean).join(' • ')
                 : ORDER_TYPE_LABEL[sitting.orderType] ?? sitting.orderType}
             </p>
@@ -2423,7 +2437,7 @@ function SittingCard({
                 ? 'bg-amber-100 text-amber-950 dark:bg-amber-400/15 dark:text-amber-200'
                 : active
                   ? 'bg-emerald-100 text-emerald-900 dark:bg-emerald-400/15 dark:text-emerald-200'
-                  : 'bg-secondary text-muted-foreground',
+                  : ended ? 'bg-red-100 text-red-800 dark:bg-red-400/15 dark:text-red-300' : 'bg-secondary text-muted-foreground',
             )}
           >
             <span
@@ -2433,13 +2447,13 @@ function SittingCard({
                   ? 'bg-amber-500'
                   : active
                     ? 'bg-emerald-500'
-                    : 'bg-muted-foreground',
+                    : ended ? 'bg-red-600' : 'bg-muted-foreground',
               )}
             />
-            <span>{active && onlyPendingActivation ? 'Awaiting' : sitting.state}</span>
+            <span>{ended ? 'Session ended' : active ? 'Active' : onlyPendingActivation ? 'Awaiting' : 'Status unavailable'}</span>
           </span>
 
-          <DropdownMenu>
+          {(canRead || canAddItems || canCancel || canRefund) && <DropdownMenu modal={false}>
             <DropdownMenuTrigger asChild>
               <Button
                 variant="ghost"
@@ -2451,36 +2465,15 @@ function SittingCard({
               </Button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end" className="w-52">
-              <DropdownMenuItem onClick={() => onView(sitting.latest)}>
-                <Eye className="mr-2 size-4" /> Open latest order
-              </DropdownMenuItem>
-              {active && canAddItems && isTakeawayOrDelivery && (
-                <DropdownMenuItem
-                  disabled={!canAddToThisOrder}
-                  onClick={() => onAddItems?.(sitting.latest)}
-                >
-                  <PlusCircle className="mr-2 size-4" /> Add Items
-                </DropdownMenuItem>
-              )}
-              <DropdownMenuItem onClick={() => onBill(sitting, false)} disabled={awaiting} aria-label={`View bill for ${cardName}`}>
-                <FileText className="mr-2 size-4" /> Bill
-              </DropdownMenuItem>
-              <DropdownMenuItem onClick={() => onBill(sitting, true)} disabled={awaiting}>
-                <Printer className="mr-2 size-4" /> Print bill
-              </DropdownMenuItem>
-              <DropdownMenuItem onClick={() => onOpenOrders(sitting)}>
-                <Layers className="mr-2 size-4" /> View orders &amp; bill
-              </DropdownMenuItem>
-              {active && canEndSession && Boolean(sitting.sessionId) && (
-                <DropdownMenuItem
-                  disabled={!active || ending}
-                  onClick={() => onEndSession(sitting)}
-                >
-                  <XCircle className="mr-2 size-4" /> {ending ? 'Ending…' : 'End session'}
-                </DropdownMenuItem>
-              )}
+              {canRead && <DropdownMenuItem onSelect={onView}><Eye /> View Order Details</DropdownMenuItem>}
+              {canAddItems && <DropdownMenuItem disabled={!acceptsSessionOrders(sitting) || paymentBusy} onSelect={onAddItems}><PlusCircle /> Add Items</DropdownMenuItem>}
+              {canRead && <DropdownMenuItem disabled={!issued} onSelect={() => onBill(sitting, 'bill')}><FileText /> View Bill</DropdownMenuItem>}
+              {canRead && <DropdownMenuItem disabled={!issued} onSelect={() => onBill(sitting, 'receipt')}><Printer /> Print Receipt</DropdownMenuItem>}
+              {(canCancel || canRefund) && (canRead || canAddItems) && <DropdownMenuSeparator />}
+              {canCancel && <DropdownMenuItem disabled={!cancellableSessionOrders(sitting).length || paymentBusy} onSelect={onCancel} className="text-destructive"><Trash2 /> Cancel Order</DropdownMenuItem>}
+              {canRefund && <DropdownMenuItem disabled={paymentBusy || !canStartSessionRefund(issued, independentEnded(sitting))} onSelect={onRefund}><ReceiptText /> {issued?.refund?.status === 'PENDING_CONFIRMATION' && issued.refund.attemptKey ? 'Resume Refund' : issued?.refund?.status === 'PENDING_CONFIRMATION' && issued.refund.canReconcile ? 'Reconcile Refund' : 'Issue Refund'}</DropdownMenuItem>}
             </DropdownMenuContent>
-          </DropdownMenu>
+          </DropdownMenu>}
         </div>
       </div>
 
@@ -2525,7 +2518,8 @@ function SittingCard({
             now={now}
             expanded={currentExpansion.openId === order.id}
             onToggle={() => setExpansion(toggleOrderExpansion(currentExpansion, order.id))}
-            onOpen={() => onOpenOrder(order)}
+            onOpen={canRead ? () => onOpenOrder(order) : undefined}
+            onWork={(active || onlyPendingActivation) && !sitting.paidOff && canWorkOrder(order) ? () => onWorkOrder(order) : undefined}
           />
         ))}
       </div>
@@ -2533,14 +2527,24 @@ function SittingCard({
       {/* Payment summary and bottom actions */}
       <div className="grid min-w-0 gap-2.5">
         <div className="rounded-[14px] border border-orange-900/12 bg-orange-100/45 px-0.5 py-2 dark:border-white/12 dark:bg-orange-300/[0.07]">
-          <dl aria-label="Bill totals" className="grid grid-cols-3 divide-x divide-orange-900/12 dark:divide-white/12">
-            <Figure label="Total" icon={Layers} amount={billTotal} currencySymbol={currencySymbol} />
-            <Figure label="Due" icon={ReceiptText} amount={billDue} currencySymbol={currencySymbol} tone={billDue ? 'due' : undefined} />
-            <Figure label="Paid" icon={Wallet} amount={billPaid} currencySymbol={currencySymbol} tone="paid" />
+          <dl aria-label="Bill totals" className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] items-center divide-x divide-orange-900/12 dark:divide-white/12">
+            <Figure label="Total" icon={Layers} amount={financial.total} currencySymbol={currencySymbol} struck={financial.badge === 'Cancelled'} />
+            <Figure label={financial.label} icon={Wallet} amount={financial.amount} currencySymbol={currencySymbol} tone={financial.badge === 'Due' ? 'due' : undefined} />
+            <div className="grid place-items-center px-1.5 @[20rem]/session:px-3"><dt className="sr-only">Payment status</dt><dd className={cn('whitespace-nowrap rounded-full px-2 py-1 text-[10px] font-bold @[20rem]/session:text-xs',
+              financial.badge === 'Paid' ? 'bg-emerald-100 text-emerald-900 dark:bg-emerald-400/15 dark:text-emerald-200'
+              : financial.badge === 'Refunded' ? 'bg-amber-100 text-amber-900 dark:bg-amber-400/15 dark:text-amber-200'
+              : 'bg-red-100 text-red-800 dark:bg-red-400/15 dark:text-red-300')}>{financial.badge}</dd></div>
           </dl>
         </div>
 
-        <div className={cn(
+        {financial.badge === 'Cancelled' || financial.badge === 'Refunded' || (financial.badge === 'Paid' && ended) ? (
+          <div className={cn('flex min-h-11 items-center justify-center gap-2 rounded-xl border px-2 text-sm font-bold', financial.badge === 'Paid'
+            ? 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-400/20 dark:bg-emerald-400/10 dark:text-emerald-200'
+            : 'border-red-200 bg-red-50 text-red-800 dark:border-red-400/20 dark:bg-red-400/10 dark:text-red-200')}>
+            {financial.badge === 'Paid' ? <CircleCheck className="size-4" aria-hidden /> : <XCircle className="size-4" aria-hidden />}
+            {financial.badge === 'Paid' ? 'Order Completed' : financial.badge === 'Cancelled' ? 'Order Cancelled' : 'Refund Completed'}
+          </div>
+        ) : financial.badge === 'Due' && <div className={cn(
           'grid min-w-0 items-stretch gap-1.5',
           active
             ? '@[16.5rem]/session:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]'
@@ -2565,15 +2569,10 @@ function SittingCard({
               )}
             />
             <span>{servingLabel}</span>
-          </div> : <>
-            <span className="min-w-0 self-center text-xs font-semibold text-muted-foreground [overflow-wrap:anywhere]">{paymentLabel}</span>
-            <Button size="sm" variant="outline" disabled={awaiting} onClick={() => onBill(sitting, false)} className="h-11 gap-1.5 rounded-xl px-3 text-xs font-semibold">
-              <ReceiptText aria-hidden className="size-4" /> Bill
-            </Button>
-          </>}
+          </div> : null}
           {settlementRetryOrder ? <Button type="button" variant="outline" disabled={retryingSettlement} onClick={() => onRetrySettlement(settlementRetryOrder)} className="h-auto min-h-11 min-w-0 whitespace-normal rounded-xl px-2.5 py-1.5">
             Retry settlement
-          </Button> : <Button
+          </Button> : (active ? hasPayPerm : ended && canRead && canCollectPay) && <Button
             disabled={active && !canPay}
             title={active && !canPay ? paymentReason : undefined}
             onClick={() => {
@@ -2585,7 +2584,7 @@ function SittingCard({
               'h-auto min-h-11 min-w-0 gap-1 rounded-xl px-2.5 py-1.5 text-center text-xs font-bold leading-tight whitespace-normal transition-colors motion-reduce:transition-none',
               !active && 'col-span-full @[21rem]/session:col-span-1',
               canPay
-                ? 'border border-orange-700 bg-gradient-to-br from-orange-700 to-orange-800 text-white shadow-[0_5px_12px_-6px_rgba(194,65,12,0.75)] hover:from-orange-800 hover:to-orange-900 dark:border-orange-500/50 cursor-pointer'
+                ? 'border border-emerald-700 bg-emerald-700 text-white hover:bg-emerald-800 cursor-pointer'
                 : active
                   ? 'border border-border bg-muted text-muted-foreground dark:border-white/15 dark:bg-secondary shadow-none disabled:opacity-100 disabled:cursor-not-allowed'
                   : 'border border-border bg-card text-foreground hover:bg-secondary cursor-pointer shadow-xs',
@@ -2594,7 +2593,7 @@ function SittingCard({
             <span>{active || canPay ? 'Complete & Pay' : 'Session Details'}</span>
             <ChevronRight aria-hidden className="size-4 stroke-[2.5] shrink-0" />
           </Button>}
-        </div>
+        </div>}
       </div>
     </Card>
   )
@@ -2604,12 +2603,13 @@ function compactMoney(symbol: string, amount: number) {
   return Number.isInteger(amount) ? `${symbol}${amount.toLocaleString('en-IN')}` : money(symbol, amount)
 }
 
-function Figure({ icon: Icon, label, amount, currencySymbol, tone }: {
+function Figure({ icon: Icon, label, amount, currencySymbol, tone, struck }: {
   icon?: typeof Layers
   label: string
   amount: number | null
   currencySymbol: string
   tone?: 'paid' | 'due'
+  struck?: boolean
 }) {
   return (
     <div className="flex min-w-0 flex-col items-center gap-0.5 px-1 py-0.5 text-center">
@@ -2627,13 +2627,15 @@ function Figure({ icon: Icon, label, amount, currencySymbol, tone }: {
       <dd
         aria-label={amount === null ? 'Unknown' : undefined}
         className={cn(
-          'text-[18px] @[20rem]/session:text-[21px] font-extrabold tabular-nums leading-tight tracking-tight [overflow-wrap:anywhere]',
+          'max-w-full whitespace-nowrap text-[length:clamp(0.7rem,5cqw,1.3rem)] font-extrabold tabular-nums leading-tight tracking-tight',
+          (amount !== null && Math.abs(amount) >= 100000) && 'text-[length:clamp(0.58rem,3.7cqw,1rem)]',
+          struck && 'line-through opacity-65',
           tone === 'paid' && 'text-emerald-700 dark:text-emerald-300',
-          tone === 'due' && 'text-orange-800 dark:text-orange-300',
+          tone === 'due' && 'text-red-800 dark:text-red-300',
           !tone && 'text-foreground',
         )}
       >
-        {amount === null ? '—' : compactMoney(currencySymbol, amount)}
+        {amount === null ? '—' : money(currencySymbol, amount)}
       </dd>
     </div>
   )
@@ -2672,6 +2674,7 @@ function OrderRow({
   expanded,
   onToggle,
   onOpen,
+  onWork,
 }: {
   order: Order
   currencySymbol: string
@@ -2680,8 +2683,10 @@ function OrderRow({
   now?: number
   expanded: boolean
   onToggle: () => void
-  onOpen: () => void
+  onOpen?: () => void
+  onWork?: () => void
 }) {
+  const t = useT()
   const id = useId()
   const [showAllItems, setShowAllItems] = useState(false)
   const [prevExpanded, setPrevExpanded] = useState(expanded)
@@ -2695,7 +2700,7 @@ function OrderRow({
     : ['PENDING', 'PENDING_ACTIVATION'].includes(order.status) ? Hourglass
       : order.status === 'CANCELLED' ? XCircle : CircleCheck
   const statusLabel = order.status === 'PENDING_ACTIVATION' ? 'Awaiting Acceptance' : state?.label ?? order.status
-  const previewNames = order.items.map((item) => item.name).join(', ')
+  const previewNames = order.items.slice(0, 2).map(item => `${item.name}${item.portion ? ` (${item.portion})` : ''}`).join(' · ')
   const overflowItemCount = order.items.length - 2
 
   return (
@@ -2703,7 +2708,7 @@ function OrderRow({
       data-order-row={order.id}
       className={cn(
         'min-w-0 overflow-hidden rounded-[14px] border bg-card transition-colors duration-[250ms] ease-in-out motion-reduce:transition-none',
-        expanded
+        order.status === 'CANCELLED' ? 'border-red-300/75 dark:border-red-500/35' : expanded
           ? 'border-orange-400/60 dark:border-primary/45 shadow-xs'
           : 'border-stone-300/75 dark:border-white/14 hover:border-orange-300/75 dark:hover:border-white/20',
       )}
@@ -2716,7 +2721,7 @@ function OrderRow({
         aria-label={`Order #${order.orderNumber}, ${statusLabel}`}
         className={cn(
           'group block min-h-11 w-full border-b px-2.5 py-2 @[20rem]/session:px-3 text-left cursor-pointer transition-colors duration-[250ms] ease-in-out motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary/60',
-          expanded
+          order.status === 'CANCELLED' ? 'border-red-500/15 bg-red-500/6' : expanded
             ? 'border-orange-500/15 bg-orange-500/[0.06] dark:border-white/10 dark:bg-orange-500/[0.08]'
             : 'border-transparent bg-transparent hover:bg-orange-500/[0.03] dark:hover:bg-white/[0.02]',
         )}
@@ -2748,7 +2753,7 @@ function OrderRow({
                   ? 'bg-amber-500/12 text-amber-800 border-amber-500/25 dark:bg-amber-500/15 dark:text-amber-300 dark:border-amber-500/30'
                   : ['READY', 'SERVED', 'COMPLETED'].includes(order.status)
                     ? 'bg-emerald-500/12 text-emerald-800 border-emerald-500/25 dark:bg-emerald-500/15 dark:text-emerald-300 dark:border-emerald-500/30'
-                    : 'bg-secondary text-muted-foreground border-border/50',
+                    : order.status === 'CANCELLED' ? 'bg-red-500/12 text-red-800 border-red-500/25 dark:text-red-300' : 'bg-secondary text-muted-foreground border-border/50',
             )}
           >
             <StatusIcon aria-hidden className="size-3 shrink-0" />
@@ -2782,28 +2787,14 @@ function OrderRow({
                   <DishThumb src={dishImages[order.items[1]?.menuItemId]} />
                 )}
 
-                {/* 3rd thumbnail: visible on wider screens if space allows */}
-                {order.items.length >= 3 && (
-                  <DishThumb
-                    className="hidden @[20rem]/session:grid"
-                    src={dishImages[order.items[2]?.menuItemId]}
-                  />
+                {overflowItemCount > 0 && (
+                  <span className="grid h-8 min-w-8 shrink-0 place-items-center rounded-lg border border-orange-900/10 bg-orange-100/65 px-1 text-[11px] font-bold tabular-nums text-orange-800 dark:border-white/10 dark:bg-orange-400/15 dark:text-orange-300">
+                    +{overflowItemCount}
+                  </span>
                 )}
 
-                {/* +N badge when items exceed what's visible */}
-                {order.items.length > 3 ? (
-                  <span className="grid h-8 min-w-8 shrink-0 place-items-center rounded-lg border border-orange-900/10 bg-orange-100/65 px-1 text-[11px] font-bold tabular-nums text-orange-800 dark:border-white/10 dark:bg-orange-400/15 dark:text-orange-300">
-                    <span className="@[20rem]/session:hidden">+{order.items.length - 2}</span>
-                    <span className="hidden @[20rem]/session:inline">+{order.items.length - 3}</span>
-                  </span>
-                ) : order.items.length === 3 ? (
-                  <span className="grid size-8 shrink-0 place-items-center rounded-lg border border-orange-900/10 bg-orange-100/65 text-[11px] font-bold tabular-nums text-orange-800 dark:border-white/10 dark:bg-orange-400/15 dark:text-orange-300 @[20rem]/session:hidden">
-                    +1
-                  </span>
-                ) : null}
-
                 <span className="min-w-0 flex-1 pl-0.5">
-                  <span className="line-clamp-2 text-xs leading-tight font-medium text-foreground/85 [overflow-wrap:anywhere]">
+                  <span className={cn('line-clamp-2 text-xs leading-tight font-medium text-foreground/85 [overflow-wrap:anywhere]', order.status === 'CANCELLED' && 'line-through')}>
                     {previewNames}
                   </span>
                 </span>
@@ -2839,12 +2830,12 @@ function OrderRow({
                     >
                       <div className={index > 1 ? 'min-h-0 overflow-hidden' : undefined}>
                         <div className={cn(
-                          'grid min-w-0 grid-cols-[auto_minmax(0,1fr)_auto_minmax(0,29%)] items-center gap-1.5 py-1.5',
+                          'grid min-w-0 grid-cols-[auto_minmax(0,1fr)_auto_auto] items-center gap-1.5 py-1.5',
                           index > 0 && 'border-t border-border/50',
                         )}>
                           <DishThumb src={dishImages[item.menuItemId]} />
                           <div className="min-w-0 [overflow-wrap:anywhere]">
-                            <p className="font-bold text-xs sm:text-[13.5px] text-foreground leading-tight">
+                            <p className={cn('font-bold text-xs sm:text-[13.5px] text-foreground leading-tight', (item.status === 'CANCELLED' || order.status === 'CANCELLED') && 'line-through opacity-65')}>
                               {item.name}
                             </p>
                             {(item.portion || item.notes || (item.kotNumber && item.kotNumber > 1)) && (
@@ -2862,7 +2853,7 @@ function OrderRow({
                           <span className="font-semibold tabular-nums text-muted-foreground text-xs sm:text-[13px]">
                             ×{item.quantity}
                           </span>
-                          <span className="min-w-0 text-right text-xs font-bold tabular-nums text-foreground [overflow-wrap:anywhere]">
+                          <span className={cn('whitespace-nowrap text-right text-xs font-bold tabular-nums text-foreground', (item.status === 'CANCELLED' || order.status === 'CANCELLED') && 'line-through opacity-65')}>
                             {compactMoney(currencySymbol, item.price * item.quantity)}
                           </span>
                         </div>
@@ -2901,16 +2892,17 @@ function OrderRow({
                 Note: {order.notes}
               </p>
             )}
-            <div className="flex items-center justify-end border-t border-border/50">
-              <button
+            {(onOpen || onWork) && <div className="flex items-center justify-end gap-1 border-t border-border/50">
+              {onWork && <Button type="button" variant="outline" size="sm" onClick={onWork}>{order.status === 'PENDING_ACTIVATION' ? 'Review order' : t(actionForStatus(order.status)?.label ?? 'orders.title')}</Button>}
+              {onOpen && <button
                 type="button"
                 onClick={onOpen}
                 className="inline-flex min-h-11 max-w-full items-center gap-1 rounded-lg px-2 text-xs font-semibold text-orange-700 hover:bg-orange-500/[0.07] dark:text-orange-300 dark:hover:bg-orange-400/10 transition-colors cursor-pointer"
               >
                 <span>Order details</span>
                 <ChevronRight aria-hidden className="size-3.5 stroke-[2.2]" />
-              </button>
-            </div>
+              </button>}
+            </div>}
           </div>
         </div>
       </div>

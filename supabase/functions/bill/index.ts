@@ -57,6 +57,10 @@ Deno.serve(async (req: Request) => {
     if (req.method !== "GET") return json(req, { error: "Method not allowed" }, 405);
     return await get(req, orderId);
   } catch (err) {
+    if (req.method === "GET") {
+      console.error("Bill read failed", (err as Error).message);
+      return json(req, { error: "Could not load the complete bill. Please try again." }, 503);
+    }
     return json(req, { error: (err as Error).message ?? "Unexpected error" }, 500);
   }
 });
@@ -78,12 +82,13 @@ async function checkForTenant(
 
   // A named check wins.
   if (checkId) {
-    const { data: named } = await db
+    const { data: named, error } = await db
       .from("table_checks")
       .select("*")
       .eq("tenant_id", tenantId)
       .eq("id", checkId)
       .maybeSingle();
+    if (error) throw new Error("Check lookup failed");
     if (!named) return null;
     return await loadCheck(tenantId, named);
   }
@@ -91,7 +96,7 @@ async function checkForTenant(
   // Strictly session-scoped: each diner session has its own independent bill.
   // Never fall back to table_id alone, which would merge or leak another sitting's check.
   if (sessionId) {
-    const { data: sessionCheck } = await db
+    const { data: sessionCheck, error: sessionError } = await db
       .from("table_checks")
       .select("*")
       .eq("tenant_id", tenantId)
@@ -99,11 +104,12 @@ async function checkForTenant(
       .order("opened_at", { ascending: false })
       .limit(1)
       .maybeSingle();
+    if (sessionError) throw new Error("Session check lookup failed");
     if (sessionCheck) {
       return await loadCheck(tenantId, sessionCheck);
     }
 
-    const { data: anchoredCheck } = await db
+    const { data: anchoredCheck, error: anchorError } = await db
       .from("table_checks")
       .select("*")
       .eq("tenant_id", tenantId)
@@ -111,6 +117,7 @@ async function checkForTenant(
       .order("opened_at", { ascending: false })
       .limit(1)
       .maybeSingle();
+    if (anchorError) throw new Error("Anchored check lookup failed");
     if (anchoredCheck) {
       return await loadCheck(tenantId, anchoredCheck);
     }
@@ -177,7 +184,7 @@ async function loadCheck(tenantId: string, open: any) {
     orderQuery = orderQuery.eq("table_session_id", open.session_id);
   }
 
-  const [{ data: orders }, { data: payments }, { data: settings }] = await Promise.all([
+  const [ordersResult, paymentsResult, settingsResult, tenantResult] = await Promise.all([
     orderQuery.order("created_at", { ascending: true }),
     // Every payment, including reversed ones: a refund is a line on the bill,
     // not a number that quietly disappeared from it.
@@ -188,9 +195,16 @@ async function loadCheck(tenantId: string, open: any) {
       .eq("check_id", open.id)
       .order("created_at", { ascending: true }),
     db.from("settings").select("key, value").eq("tenant_id", tenantId),
+    db.from("tenants").select("*").eq("id", tenantId).maybeSingle(),
   ]);
-
-  const { data: tenant } = await db.from("tenants").select("*").eq("id", tenantId).maybeSingle();
+  const { data: orders } = ordersResult, { data: payments } = paymentsResult, { data: settings } = settingsResult, { data: tenant } = tenantResult;
+  if (ordersResult.error || paymentsResult.error || settingsResult.error || tenantResult.error ||
+      !Array.isArray(orders) || !Array.isArray(payments) || !Array.isArray(settings) || !tenant?.name ||
+      orders.some((o: any) => !Array.isArray(o.items)) ||
+      (open.status === "PAID" && (!orders.length || (Number(open.paid_total) > 0 && !payments.length)))) {
+    throw new Error("Required bill orders, payments or seller information could not be verified");
+  }
+  if (open.invoice_identity && !open.invoice_identity.restaurant?.name) throw new Error("Invalid issued seller snapshot");
 
   const settingsMap: Record<string, string> = {};
   for (const row of settings ?? []) settingsMap[row.key] = row.value;
@@ -262,6 +276,24 @@ async function loadCheck(tenantId: string, open: any) {
  * Keeping the shape identical means the same dialog draws it, the same print
  * template prints it, and nothing has to be maintained twice.
  */
+function appliedGst(orders: any[], totalTax: number) {
+  const buckets = new Map<number | null, { rate: number | null; taxable: number; tax: number }>();
+  for (const order of orders) {
+    const rate = order.applied_tax_rate == null ? null : Number(order.applied_tax_rate);
+    const row = buckets.get(rate) ?? { rate, taxable: 0, tax: 0 };
+    row.taxable += Math.round((Number(order.items_total) - Number(order.discount)) * 100);
+    row.tax += Math.round(Number(order.tax) * 100);
+    buckets.set(rate, row);
+  }
+  const gstTotalPaise = Math.round(totalTax * 100);
+  const cgstPaise = Math.ceil(gstTotalPaise / 2);
+  const rows = [...buckets.values()].reduce((sum, row) => sum + row.tax, 0) === gstTotalPaise
+    ? [...buckets.values()].map(row => ({ ...row, taxable: row.taxable / 100, tax: row.tax / 100 })) : [];
+  const rate = rows.length === 1 ? rows[0].rate : null;
+  return { rate, cgstRate: rate == null ? null : rate / 2, sgstRate: rate == null ? null : rate / 2,
+    cgstAmount: cgstPaise / 100, sgstAmount: (gstTotalPaise - cgstPaise) / 100, totalTax, rates: rows };
+}
+
 function dinerDocument(
   check: any,
   orders: any[],
@@ -291,12 +323,6 @@ function dinerDocument(
     .toFixed(2);
 
   const identity = check.invoice_identity;
-  const taxRate = Number(identity ? identity.taxRate : tenant?.tax_rate ?? 0);
-  const gstTotalPaise = Math.round(tax * 100);
-  const cgstPaise = Math.ceil(gstTotalPaise / 2);
-  const sgstPaise = gstTotalPaise - cgstPaise;
-  const cgstAmount = +(cgstPaise / 100).toFixed(2);
-  const sgstAmount = +(sgstPaise / 100).toFixed(2);
 
   const items = orders.flatMap((o: any) =>
     (o.items ?? []).map((it: any) => ({
@@ -363,14 +389,7 @@ function dinerDocument(
     discount,
     promoCode: null,
     taxableAmount: +(subtotal - discount).toFixed(2),
-    taxBreakup: {
-      rate: taxRate,
-      cgstRate: taxRate / 2,
-      sgstRate: taxRate / 2,
-      cgstAmount,
-      sgstAmount,
-      totalTax: tax,
-    },
+    taxBreakup: appliedGst(orders, tax),
     serviceCharge,
     grandTotal: total,
     paidTotal: paid,
@@ -423,8 +442,8 @@ async function getCheck(req: Request): Promise<Response> {
   let data;
   try {
     data = await checkForTenant(tenantId, sessionId, checkId);
-  } catch (err) {
-    return json(req, { error: `Could not load bill: ${(err as Error).message}` }, 500);
+  } catch {
+    return json(req, { error: "Could not load the complete bill. Please try again." }, 503);
   }
   if (!data) return json(req, { error: "No bill for that table yet." }, 404);
 
@@ -441,7 +460,9 @@ async function getCheck(req: Request): Promise<Response> {
     else if (row && g.ok) {
       fullRefund = {
         status: "PENDING_CONFIRMATION", method: row.method, amount: Number(row.amount), requestedAt: row.requested_at,
-        ...(canResume && row.actor_id === g.session.subjectId && row.actor_kind === g.session.kind ? { attemptKey: row.attempt_key } : {}),
+        ...(canResume && row.actor_id === g.session.subjectId && row.actor_kind === g.session.kind
+          ? { attemptKey: row.attempt_key }
+          : canResume && g.session.kind === "owner" && g.session.roleName === "Owner" ? { canReconcile: true } : {}),
       };
     }
   }
@@ -476,8 +497,7 @@ async function getCheck(req: Request): Promise<Response> {
         orderNumbers: document.orderNumbers, items: document.items,
         subtotal: document.subtotal, taxableAmount: document.taxableAmount,
         discount: document.discount, serviceCharge: document.serviceCharge,
-        taxBreakup: check.invoice_identity ? document.taxBreakup
-          : { cgstAmount: document.taxBreakup.cgstAmount, sgstAmount: document.taxBreakup.sgstAmount, totalTax: document.taxBreakup.totalTax },
+        taxBreakup: document.taxBreakup,
       });
     }
     // The invoice still records the original payment. Refund evidence sits alongside it.
@@ -492,7 +512,7 @@ async function getCheck(req: Request): Promise<Response> {
   const sgstPaise = gstTotalPaise - cgstPaise;
   const cgstAmount = +(cgstPaise / 100).toFixed(2);
   const sgstAmount = +(sgstPaise / 100).toFixed(2);
-  const taxRate = Number(check.invoice_identity ? check.invoice_identity.taxRate : data.tenant?.tax_rate ?? 5);
+  const taxRate = appliedGst(live, tax).rate;
   const serviceRate = Number(data.tenant?.service_charge ?? 0);
 
   return json(req, {
@@ -901,6 +921,26 @@ async function refund(req: Request): Promise<Response> {
   if (!g.ok) return g.response;
 
   const b = await req.json().catch(() => ({} as any));
+  if (b?.step === "reconcile") {
+    if (g.session.kind !== "owner" || g.session.roleName !== "Owner") return json(req, { error: "Owner access is required." }, 403);
+    if (!isUuid(b.checkId) || !isUuid(b.sessionId) || b.moneyReturned !== true || b.operatorUnavailable !== true ||
+        typeof b.evidence !== "string" || b.evidence.trim().length < 12 || b.evidence.length > 500 ||
+        typeof b.returnedAt !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/.test(b.returnedAt) ||
+        !Number.isFinite(Date.parse(b.returnedAt)) ||
+        (b.externalReference != null && (typeof b.externalReference !== "string" || b.externalReference.length > 120))) {
+      return json(req, { error: "Provide evidence, return time and unavailable-operator attestation." }, 400);
+    }
+    const { data, error } = await admin().rpc("reconcile_restaurant_check_refund", {
+      p_tenant: g.session.tenantId, p_actor: g.session.subjectId, p_check: b.checkId, p_session: b.sessionId,
+      p_evidence: b.evidence.trim(), p_returned_at: b.returnedAt, p_external_reference: b.externalReference ?? null,
+    });
+    if (error || !data?.confirmed_at) {
+      if (error?.message?.includes("REFUND_OWNER_REQUIRED")) return json(req, { error: "Owner access is required." }, 403);
+      if (error?.code === "23505" || error?.message?.includes("REFUND_")) return json(req, { error: "The reservation or evidence could not be reconciled. Verify the original return." }, 409);
+      return json(req, { error: "Could not confirm reconciliation. Check the original attempt before retrying." }, 503);
+    }
+    return json(req, publicRestaurantRefund(data));
+  }
   if (b?.step !== undefined) return await recordFullRefund(req, g.session, b);
   const paymentId = b.paymentId ? String(b.paymentId) : "";
   if (!paymentId) return json(req, { error: "paymentId is required" }, 400);
@@ -1196,7 +1236,7 @@ async function get(req: Request, orderId: string | null): Promise<Response> {
 
   const { data: order, error } = await query.maybeSingle();
 
-  if (error) return json(req, { error: error.message }, 500);
+  if (error) return json(req, { error: "Could not load the complete bill. Please try again." }, 503);
   if (!order) return json(req, { error: "Order not found" }, 404);
 
   // A held order is not a bill. It has a price, but nobody has accepted the
@@ -1221,6 +1261,7 @@ async function get(req: Request, orderId: string | null): Promise<Response> {
   }
 
   const tenant = Array.isArray(order.tenant) ? order.tenant[0] : order.tenant;
+  if (!tenant?.name || !Array.isArray(order.items) || !order.items.length) throw new Error("Required order lines or seller information are missing");
   let table = Array.isArray(order.table) ? order.table[0] : order.table;
 
   // If table wasn't directly joined on order, trace via table_session_id or check_id
@@ -1247,10 +1288,11 @@ async function get(req: Request, orderId: string | null): Promise<Response> {
   const items = Array.isArray(order.items) ? order.items : [];
 
   // Fetch GSTIN/FSSAI from settings (never fake these)
-  const { data: settings } = await db
+  const { data: settings, error: settingsError } = await db
     .from("settings")
     .select("key, value")
     .eq("tenant_id", tenant.id);
+  if (settingsError || !Array.isArray(settings)) throw new Error("Seller identity lookup failed");
   const settingsMap: Record<string, string> = {};
   for (const s of settings || []) settingsMap[s.key] = s.value;
 
@@ -1258,11 +1300,6 @@ async function get(req: Request, orderId: string | null): Promise<Response> {
   const fssai = settingsMap.fssai || null;
 
   // Calculate GST breakup (CGST + SGST = half each of total tax, for intra-state)
-  const taxRate = tenant.tax_rate;
-  const cgstRate = taxRate / 2;
-  const sgstRate = taxRate / 2;
-  const cgstAmount = +(order.tax / 2).toFixed(2);
-  const sgstAmount = +(order.tax - cgstAmount).toFixed(2);
 
   // Generate bill number (order number with prefix)
   const billNumber = `BILL-${String(order.order_number).padStart(6, "0")}`;
@@ -1310,14 +1347,7 @@ async function get(req: Request, orderId: string | null): Promise<Response> {
     promoCode: order.promo_code,
     taxableAmount: +(order.items_total - order.discount).toFixed(2),
     // Tax breakup
-    taxBreakup: {
-      rate: taxRate,
-      cgstRate,
-      sgstRate,
-      cgstAmount,
-      sgstAmount,
-      totalTax: order.tax,
-    },
+    taxBreakup: appliedGst([order], Number(order.tax)),
     serviceCharge: order.service_charge,
     grandTotal: order.total,
     // Payment

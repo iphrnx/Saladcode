@@ -92,14 +92,14 @@ check(
 // 6. Accurate Awaiting / No bill yet states
 check(
   "SittingCard detects onlyPendingActivation and renders Awaiting + No bill yet",
-  src.includes("onlyPendingActivation ? 'Awaiting' : sitting.state") &&
+  src.includes("onlyPendingActivation ? 'Awaiting' : 'Status unavailable'") &&
   src.includes("No bill yet"),
 );
 
 // 7. Menu actions and scroll bounds
 check(
-  "The session menu exposes the Bill action",
-  src.includes('aria-label={`View bill for ${cardName}`}'),
+  "The session menu gates Bill and Receipt on a confirmed issued bill",
+  /disabled=\{!issued\}[^\n]+View Bill/.test(src) && /disabled=\{!issued\}[^\n]+Print Receipt/.test(src),
 );
 check(
   "The session order list has bounded vertical scrolling",
@@ -139,10 +139,11 @@ check(
   src.includes("text-emerald-600 dark:text-emerald-400"),
 );
 
-// 14. Financial totals strip renders Total | Due | Paid
+// 14. Financial totals strip renders Total | dynamic amount | status badge
 check(
-  "SittingCard renders figures in Total | Due | Paid order",
-  /Figure\s+label="Total"[\s\S]*?Figure\s+label="Due"[\s\S]*?Figure\s+label="Paid"/.test(src),
+  "SittingCard renders Total, one dynamic amount, and a status-only badge",
+  /Figure\s+label="Total"[^\n]+\s+<Figure label=\{financial.label\}[^\n]+\s+<div[^\n]+Payment status/.test(src) &&
+    !/Figure\s+label="(?:Due|Paid)"/.test(src),
 );
 
 console.log(`\n${pass} passed, ${fail} failed`);

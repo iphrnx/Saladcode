@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict'
 import { runInNewContext } from 'node:vm'
 import { build } from 'esbuild'
+import { restaurantRefundReportRows } from '../src/components/views/analytics/types'
 
 const mocks: Record<string, string> = {
   serve: 'export const serve = handler => fixture.route = handler',
@@ -84,10 +85,12 @@ assert.equal(data.paymentMethods.card.amount, 80)
 assert.equal(data.paymentMethods.upi.refunds, 20)
 assert.equal(data.paymentMethods.card.refunds, 80)
 assert.equal(data.paymentMethods.totalNet, 130)
+assert.equal(data.restaurantRefundTotal, 80)
 assert.equal(data.netRevenueAfterRestaurantRefunds, 150)
 assert.equal(data.restaurantRefundTax, 4)
 assert.equal(data.taxAfterRestaurantRefunds, -4)
 assert.equal(data.discountsAndRefunds.refundCount, 2)
+assert.deepEqual(restaurantRefundReportRows(data).map(([, amount]) => amount), [80, 150, 4, -4])
 const filtered = await (await fixture.route(new Request(`http://127.0.0.1${range}&location_id=east&compare=0`))).json()
 assert.equal(filtered.totalRevenue, 150)
 assert.equal(filtered.totalOrders, 2)
@@ -95,6 +98,7 @@ assert.equal(filtered.paymentMethods.card.amount, 0)
 assert.equal(filtered.paymentMethods.card.refunds, 0)
 assert.equal(filtered.paymentMethods.upi.refunds, 20)
 assert.equal(filtered.restaurantRefundTax, 0)
+assert.deepEqual(restaurantRefundReportRows(filtered), [])
 assert.equal(filtered.previousPeriod, null)
 console.log('PASS Asia/Kolkata midnight, paid_at, comparison, cancelled orders, dated reversals, method breakdown and location filter')
 

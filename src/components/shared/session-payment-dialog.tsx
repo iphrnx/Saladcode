@@ -49,6 +49,7 @@ export function SessionPaymentDialog({
   currencySymbol = '₹',
   canCollectPayment,
   endedCheckOnly = false,
+  sessionClosureConfirmed = true,
   open,
   onOpenChange,
   onPaid,
@@ -66,6 +67,8 @@ export function SessionPaymentDialog({
   currencySymbol?: string
   canCollectPayment: boolean
   endedCheckOnly?: boolean
+  /** Orders gates the closing receipt on the server session status. */
+  sessionClosureConfirmed?: boolean
   open: boolean
   onOpenChange: (v: boolean) => void
   /** Fired after a successful settle, so the board can refresh. */
@@ -88,7 +91,7 @@ export function SessionPaymentDialog({
   const [orderCount, setOrderCount] = useState(0)
   const [ordersList, setOrdersList] = useState<any[]>([])
   const [breakup, setBreakup] = useState<{
-    cgstRate: number; sgstRate: number; cgst: number; sgst: number
+    cgstRate?: number; sgstRate?: number; cgst: number; sgst: number
   } | null>(null)
   const [invoiceNumber, setInvoiceNumber] = useState<string | null>(null)
   const [paidAt, setPaidAt] = useState<Date | null>(null)
@@ -170,12 +173,11 @@ export function SessionPaymentDialog({
       const sgstPaise = gstTotalPaise - cgstPaise
       const cgst = Number(body?.totals?.cgst ?? +(cgstPaise / 100).toFixed(2))
       const sgst = Number(body?.totals?.sgst ?? +(sgstPaise / 100).toFixed(2))
-      const taxable = Math.max(0, subtotal - discount)
-      const taxRate = Number(body?.taxRate ?? body?.totals?.taxRate ?? (taxable > 0 ? +((totalTax / taxable) * 100).toFixed(1) : 5))
+      const taxRate = body?.taxRate ?? body?.totals?.taxRate
 
       setBreakup({
-        cgstRate: +(taxRate / 2).toFixed(1),
-        sgstRate: +(taxRate / 2).toFixed(1),
+        cgstRate: typeof taxRate === 'number' ? taxRate / 2 : undefined,
+        sgstRate: typeof taxRate === 'number' ? taxRate / 2 : undefined,
         cgst,
         sgst,
       })
@@ -320,12 +322,7 @@ export function SessionPaymentDialog({
     const sgstPaise = gstTotalPaise - cgstPaise
     cgst = cgst ?? +(cgstPaise / 100).toFixed(2)
     sgst = sgst ?? +(sgstPaise / 100).toFixed(2)
-    const taxable = Math.max(0, subtotal - discount)
-    const taxRate = taxable > 0 ? +((totalTax / taxable) * 100).toFixed(1) : 5
-
     setBreakup({
-      cgstRate: +(taxRate / 2).toFixed(1),
-      sgstRate: +(taxRate / 2).toFixed(1),
       cgst,
       sgst,
     })
@@ -611,9 +608,12 @@ export function SessionPaymentDialog({
   }, [amountToPay, currencySymbol])
 
   const handleClose = useCallback(() => {
-    if (endedCheckOnly && endedAttemptBusy.current) return
+    if (activeAttemptBusy.current || endedAttemptBusy.current) return
     onOpenChange(false)
-  }, [endedCheckOnly, onOpenChange])
+  }, [onOpenChange])
+
+  const showSuccess = stage === 'done' && sessionClosureConfirmed
+  const awaitingClosure = stage === 'done' && !sessionClosureConfirmed
 
   return (
     <Dialog open={open} onOpenChange={(next) => next ? onOpenChange(true) : handleClose()}>
@@ -622,7 +622,7 @@ export function SessionPaymentDialog({
         className="w-[calc(100%-1.25rem)] max-w-[420px] max-h-[90dvh] flex flex-col gap-0 overflow-hidden rounded-[28px] border border-border/60 bg-card p-0 shadow-2xl sm:max-w-[440px]"
       >
         <DialogTitle className="sr-only">
-          {stage === 'done' ? 'Payment successful' : stage === 'failed' ? (endedCheckOnly ? 'Payment unconfirmed' : 'Payment failed') : 'Complete payment'}
+          {showSuccess ? 'Payment Successful' : awaitingClosure ? 'Confirming session closure' : stage === 'failed' ? (endedCheckOnly ? 'Payment unconfirmed' : 'Payment failed') : 'Complete & Pay'}
         </DialogTitle>
 
         {/* Pinned Header */}
@@ -652,7 +652,8 @@ export function SessionPaymentDialog({
             </div>
           )}
 
-          {stage === 'done' && (
+          {awaitingClosure && <p role="status" className="pr-10 text-sm font-semibold">Payment recorded. Waiting for the session to close. Do not collect again.</p>}
+          {showSuccess && (
             <div className="text-center pr-9">
               <h2 className="text-[20px] font-extrabold leading-tight tracking-tight text-foreground sm:text-[22px]">
                 Payment Successful
@@ -740,8 +741,8 @@ export function SessionPaymentDialog({
                   roundOff={totals.roundOff}
                   total={totals.total}
                   due={amountToPay}
-                  cgstRate={breakup?.cgstRate}
-                  sgstRate={breakup?.sgstRate}
+                  cgstRate={breakup?.cgstRate ?? null}
+                  sgstRate={breakup?.sgstRate ?? null}
                   cgst={breakup?.cgst}
                   sgst={breakup?.sgst}
                 />
@@ -887,7 +888,7 @@ export function SessionPaymentDialog({
           )}
 
           {/* ---- it worked ---- */}
-          {stage === 'done' && (
+          {showSuccess && (
             <div className="py-2">
               {/* Cloche graphic */}
               <div className="relative mx-auto mt-0.5 grid size-20 place-items-center">
@@ -974,8 +975,8 @@ export function SessionPaymentDialog({
                   roundOff={totals?.roundOff}
                   total={totals?.total ?? 0}
                   paid={totals?.total ?? 0}
-                  cgstRate={breakup?.cgstRate}
-                  sgstRate={breakup?.sgstRate}
+                  cgstRate={breakup?.cgstRate ?? null}
+                  sgstRate={breakup?.sgstRate ?? null}
                   cgst={breakup?.cgst}
                   sgst={breakup?.sgst}
                 />
@@ -988,10 +989,10 @@ export function SessionPaymentDialog({
         {/* Pinned Footer Action Buttons */}
         <div className="shrink-0 border-t border-border/40 bg-card px-4 py-3 sm:px-6">
           {stage === 'pay' && (
-            <Button
+            <div className="flex items-center gap-2"><Button variant="outline" onClick={handleClose} disabled={busy}>Go Back</Button><Button
               onClick={() => void pay()}
               disabled={busy || loading || !totals || Boolean(loadError)}
-              className="h-12 w-full rounded-2xl bg-primary hover:bg-primary/90 text-[15px] font-bold text-primary-foreground shadow-md shadow-primary/25 transition-all cursor-pointer flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
+              className="h-auto min-h-12 min-w-0 flex-1 whitespace-normal rounded-2xl bg-primary py-2 text-sm font-bold text-primary-foreground hover:bg-primary/90"
             >
               {busy || loading ? (
                 <Loader2 className="mr-2 size-5 animate-spin" />
@@ -1006,24 +1007,24 @@ export function SessionPaymentDialog({
                 'Close Bill'
               ) : (
                 <>
-                  Complete Payment
-                  <span className="ml-2 font-extrabold tabular-nums">
+                  Confirm Payment
+                  <span className="font-extrabold tabular-nums whitespace-nowrap">
                     {amountText}
                   </span>
                 </>
               )}
-            </Button>
+            </Button></div>
           )}
 
-          {stage === 'done' && (
-            <div className="grid grid-cols-2 gap-3">
-              <Button
+          {showSuccess && (
+            <div className={cn('grid gap-3', onViewBill && 'grid-cols-2')}>
+              {onViewBill && <Button
                 onClick={() => onViewBill?.(sittingKey)}
                 className="h-11 gap-2 whitespace-nowrap rounded-xl bg-primary px-3 text-[14px] font-semibold text-primary-foreground shadow-sm shadow-primary/25 hover:bg-primary/90 cursor-pointer"
               >
                 <ReceiptText className="size-4" />
                 View Bill
-              </Button>
+              </Button>}
               <Button
                 variant="outline"
                 onClick={handleClose}

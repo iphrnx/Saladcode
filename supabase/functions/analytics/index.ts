@@ -936,6 +936,7 @@ serve(async (req: Request) => {
     netSales: +netSales.toFixed(2),
     // Only net linked post-invoice refunds against recognized revenue. Legacy
     // reversals may already have removed a sale from the underlying gross.
+    restaurantRefundTotal: +restaurantRefundTotal.toFixed(2),
     netRevenueAfterRestaurantRefunds: +(totalRevenue - restaurantRefundTotal).toFixed(2),
     restaurantRefundTax: +restaurantRefundTax.toFixed(2),
     taxAfterRestaurantRefunds: +(taxCollected - restaurantRefundTax).toFixed(2),

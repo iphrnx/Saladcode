@@ -18,11 +18,13 @@ const encode = (v: object) => Buffer.from(JSON.stringify(v)).toString('base64url
 const claims = `${encode({ alg: 'HS256' })}.${encode({ role: 'service_role' })}`
 const token = `${claims}.${createHmac('sha256', 'ended-check-test-local-only-not-a-production-secret').update(claims).digest('base64url')}`
 const run = promisify(execFile)
+let failBillRead: string | undefined
 const db = createClient(rest, token, { auth: { persistSession: false, autoRefreshToken: false }, global: { fetch: async (input, init) => {
   const url = new URL(String(input))
   assert.equal(url.origin, rest)
   assert.ok(url.pathname.startsWith('/rest/v1/'))
   url.pathname = url.pathname.slice('/rest/v1'.length)
+  if (url.pathname === `/${failBillRead}`) return Response.json({ message: 'isolated query failure' }, { status: 503 })
   const args = ['exec', container, 'curl', '-sS', '--max-time', '10', '-w', '\n%{http_code}', '-X', init?.method ?? 'GET']
   new Headers(init?.headers).forEach((value, name) => args.push('-H', `${name}: ${value}`))
   if (init?.body != null) args.push('--data-binary', String(init.body))
@@ -32,8 +34,9 @@ const db = createClient(rest, token, { auth: { persistSession: false, autoRefres
   return new Response(status === 204 || status === 304 ? null : stdout.slice(0, separator), { status, headers: { 'content-type': 'application/json' } })
 } } })
 
-const tenant = randomUUID(), otherTenant = randomUUID(), table = randomUUID(), actor = randomUUID()
+const tenant = randomUUID(), otherTenant = randomUUID(), table = randomUUID(), actor = randomUUID(), owner = randomUUID()
 let actorTenant = tenant, permitted = true, refundPermitted = true
+let asOwner = false
 let route!: (req: Request) => Promise<Response>
 const stubs: Record<string, string> = {
   runtime: '',
@@ -58,7 +61,7 @@ runInNewContext(bundle.outputFiles[0].text, {
   fixture: { db, guard: (opts: { permission: string }) => {
     assert.ok(['payments.collect', 'payments.refund', 'orders.view'].includes(opts.permission))
     return permitted && (opts.permission !== 'payments.refund' || refundPermitted)
-      ? { ok: true, session: { tenantId: actorTenant, kind: 'staff', subjectId: opts.permission === 'payments.collect' ? null : actor,
+      ? { ok: true, session: { tenantId: actorTenant, kind: asOwner ? 'owner' : 'staff', roleName: asOwner ? 'Owner' : 'Cashier', subjectId: opts.permission === 'payments.collect' ? null : asOwner ? owner : actor,
         permissions: refundPermitted ? ['payments.refund', 'orders.view'] : ['orders.view'] } }
       : { ok: false, response: Response.json({}, { status: 403 }) }
   } },
@@ -264,6 +267,7 @@ if (!baseline) {
     assert.equal(receipt.restaurant.gstin, 'TEST-GSTIN')
     assert.equal(receipt.restaurant.fssai, 'TEST-FSSAI')
     assert.equal(receipt.taxBreakup.cgstAmount + receipt.taxBreakup.sgstAmount, 5.01)
+    assert.equal(receipt.taxBreakup.rate, null, 'historical rates must not be fabricated')
     const { refund: invoiceRefund, ...unchangedInvoice } = await (await doc()).json()
     assert.deepEqual(unchangedInvoice, Object.fromEntries(Object.entries(original).filter(([key]) => key !== 'refund')))
     assert.deepEqual(invoiceRefund, refund)
@@ -272,4 +276,47 @@ if (!baseline) {
     assert.equal(sql(`select count(*) from public.security_logs where tenant_id='${tenant}' and action='RESTAURANT_REFUND_CONFIRMED' and meta like '%${refund.refundNumber} %'`), '1')
     console.log(`PASS ${method}: immutable seller/tax data, isolated full return, evidence, concurrent claim and confirmation, original invoice and ledger, one receipt/audit event`)
   }
+  sql(`insert into auth.users(id, email) values ('${owner}','refund-owner@invalid.test');
+    insert into public.profiles(id, tenant_id, name, email, role) values ('${owner}','${tenant}','Fixture owner','refund-owner@invalid.test','Owner')
+    on conflict(id) do update set tenant_id=excluded.tenant_id, role='Owner', role_id=null, active=true;`)
+  const { session, check } = newCheck(false, 105, 5)
+  sql(`update public.orders set applied_tax_rate=5 where check_id='${check}';
+    insert into public.orders(tenant_id,table_id,table_session_id,check_id,status,total,items_total,tax,applied_tax_rate)
+      values ('${tenant}','${table}','${session}','${check}','SERVED',118,100,18,18);
+    update public.table_checks set total=223 where id='${check}';
+    update public.tenants set tax_rate=28 where id='${tenant}';
+    update public.table_sessions set status='ENDED', ended_at=now() where id='${session}';`)
+  await sendEndedCheckPayment(call, createEndedCheckAttempt(check, session, 'CASH', 223))
+  const doc = (format = 'document') => call(`/api/bill/check?checkId=${check}&format=${format}`, { method: 'GET' })
+  const mixed = await (await doc()).json()
+  assert.equal(mixed.grandTotal, 223)
+  assert.equal(mixed.taxBreakup.rate, null)
+  assert.equal(mixed.taxBreakup.totalTax, 23)
+  assert.deepEqual(mixed.taxBreakup.rates.sort((a: { rate: number }, b: { rate: number }) => a.rate - b.rate),
+    [{rate: 5, taxable: 100, tax: 5}, {rate: 18, taxable: 100, tax: 18}])
+  const pending = await (await refundRequest({ checkId: check, sessionId: session, attemptKey: randomUUID(), step: 'reserve', reason: 'Fixture return' })).json()
+  assert.equal(pending.status, 'PENDING_CONFIRMATION')
+  sql(`update public.staff set active=false where id='${actor}'`)
+  const recovery = { checkId: check, sessionId: session, step: 'reconcile', moneyReturned: true, operatorUnavailable: true,
+    evidence: 'Verified original till record; cashier disabled', returnedAt: pending.requestedAt.slice(0, 19) + 'Z' }
+  assert.equal((await refundRequest(recovery)).status, 403, 'non-owner cannot reconcile')
+  asOwner = true
+  actorTenant = otherTenant
+  assert.equal((await refundRequest(recovery)).status, 403, 'cross-tenant owner is denied')
+  actorTenant = tenant
+  assert.equal((await refundRequest({...recovery, evidence: ''})).status, 400)
+  const reconciled = await Promise.all([refundRequest(recovery), refundRequest(recovery)])
+  for (const res of reconciled) assert.equal(res.status, 200, await res.clone().text())
+  assert.deepEqual(await reconciled[0].json(), await reconciled[1].json())
+  assert.equal(sql(`select count(*) from public.security_logs where user_id='${owner}' and action='RESTAURANT_REFUND_RECONCILED'`), '1')
+  assert.deepEqual((await (await doc('refund-document')).json()).taxBreakup.rates.sort((a: { rate: number }, b: { rate: number }) => a.rate - b.rate), mixed.taxBreakup.rates)
+  for (const tableName of ['table_checks', 'orders', 'check_payments', 'tenants', 'settings', 'restaurant_check_refunds']) {
+    failBillRead = tableName
+    for (const format of ['document', 'refund-document']) {
+      const failing = await doc(format)
+      assert.equal(failing.status, 503, `${tableName} failed for ${format}`)
+      assert.equal('grandTotal' in await failing.json(), false)
+    }
+  }
+  console.log('PASS applied mixed rates despite settings change, owner-only concurrent recovery, and retryable required-query failures')
 }

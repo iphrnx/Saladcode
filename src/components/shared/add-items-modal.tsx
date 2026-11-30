@@ -20,6 +20,7 @@ import {
 import { type MenuPortion } from '@/lib/portions'
 import type { Order, MenuItem, Category } from '@/components/app/data-context'
 import { edgeFetch } from '@/lib/edge'
+import { cn } from '@/lib/utils'
 import { toast } from 'sonner'
 import {
   Search,
@@ -35,6 +36,8 @@ export interface AddItemsModalProps {
   open: boolean
   onOpenChange: (open: boolean) => void
   order: Order | null
+  /** Orders creates a new ticket in this already active independent sitting. */
+  session?: { id: string; title: string; context?: string }
   currencySymbol: string
   menuItems: MenuItem[]
   categories: Category[]
@@ -47,7 +50,7 @@ type PendingAddItems = { cart: CartItem[]; body: string }
 export function AddItemsModal(props: AddItemsModalProps) {
   const [pending, setPending] = useState<Record<string, PendingAddItems>>({})
   if (!props.order) return null
-  const scope = `${props.tenantId}:${props.order.id}`
+  const scope = `${props.tenantId}:${props.session ? `session:${props.session.id}` : props.order.id}`
   return <AddItemsDialog
     key={scope}
     {...props}
@@ -66,6 +69,7 @@ function AddItemsDialog({
   open,
   onOpenChange,
   order,
+  session,
   currencySymbol,
   menuItems,
   categories,
@@ -229,6 +233,13 @@ function AddItemsDialog({
     const attempt = pendingAttempt ?? {
       cart,
       body: JSON.stringify({
+        ...(session ? {
+          tableSessionId: session.id,
+          tableId: order.orderType === 'DINE_IN' ? order.tableId : undefined,
+          orderType: order.orderType,
+          customerName: order.customerName,
+          customerPhone: order.customerPhone,
+        } : {}),
         items: cart.map((c) => ({
           menuItemId: c.menuItemId,
           portion: c.portion || null,
@@ -243,7 +254,7 @@ function AddItemsDialog({
     let uncertain = true
     let updatedOrder: Order
     try {
-      const res = await edgeFetch(`/api/orders/${order.id}/items`, {
+      const res = await edgeFetch(session ? '/api/orders' : `/api/orders/${order.id}/items`, {
         method: 'POST',
         headers: {
           'content-type': 'application/json',
@@ -265,7 +276,7 @@ function AddItemsDialog({
       }
 
       updatedOrder = (await res.json()) as Order
-      if (updatedOrder?.id !== order.id) throw new Error('Unexpected order response')
+      if (session ? (!updatedOrder?.id || updatedOrder.tableSessionId !== session.id) : updatedOrder?.id !== order.id) throw new Error('Unexpected order response')
     } catch (err) {
       if (uncertain) setPendingAttempt(attempt)
       const msg = err instanceof Error ? err.message : 'Failed to add items'
@@ -278,30 +289,30 @@ function AddItemsDialog({
     }
     setPendingAttempt(null)
     setCart([])
-    toast.success(`Items added to Order #${order.orderNumber}`)
+    toast.success(session ? `Order #${updatedOrder.orderNumber} added to session` : `Items added to Order #${order.orderNumber}`)
     onSuccess(updatedOrder)
     onOpenChange(false)
   }
 
-  const orderTypeLabel = order.orderType === 'TAKEAWAY' ? 'Takeaway' : 'Delivery'
+  const orderTypeLabel = order.orderType === 'DINE_IN' ? 'Dine In' : order.orderType === 'TAKEAWAY' ? 'Takeaway' : 'Delivery'
   const customerInfo = order.customerName || order.customerPhone || 'Walk-in'
 
   return (
     <Dialog open={open} onOpenChange={(val) => !submitting && onOpenChange(val)}>
       <DialogContent
-        className="flex max-h-[92vh] w-[95vw] max-w-5xl flex-col gap-0 overflow-hidden rounded-2xl p-0 sm:max-h-[88vh]"
+        className={cn('flex max-h-[92dvh] w-[95vw] max-w-5xl flex-col gap-0 overflow-hidden rounded-2xl p-0 sm:max-h-[88dvh]', session && 'max-sm:inset-x-0 max-sm:top-auto max-sm:bottom-0 max-sm:w-full max-sm:max-w-none max-sm:translate-x-0 max-sm:translate-y-0 max-sm:rounded-b-none max-sm:data-[state=open]:slide-in-from-bottom sm:max-w-3xl')}
         showCloseButton={false}
       >
         {/* Header */}
         <div className="flex items-center justify-between border-b border-border/60 bg-card px-4 py-3 sm:px-6 sm:py-4">
           <div className="min-w-0">
             <DialogTitle className="text-lg font-bold tracking-tight sm:text-xl">
-              Adding Items to Order #{order.orderNumber}
+              {session ? 'Add Items' : `Adding Items to Order #${order.orderNumber}`}
             </DialogTitle>
             <DialogDescription className="mt-0.5 text-xs text-muted-foreground sm:text-sm">
-              <span className="font-semibold text-foreground/80">{orderTypeLabel}</span>
+              <span className="font-semibold text-foreground/80">{session?.title ?? orderTypeLabel}</span>
               {' · '}
-              <span>Customer: {customerInfo}</span>
+              <span>{session ? [session.context, `Order #${order.orderNumber}`].filter(Boolean).join(' · ') : `Customer: ${customerInfo}`}</span>
             </DialogDescription>
           </div>
           <button
@@ -332,9 +343,10 @@ function AddItemsDialog({
         )}
 
         {/* Main Content Area: Split 2-columns on desktop, stacked on mobile */}
-        <div className="grid min-h-0 flex-1 grid-cols-1 overflow-hidden md:grid-cols-[1fr_360px] lg:grid-cols-[1fr_400px]">
+        {session && <p className="mx-3 mt-3 rounded-lg bg-emerald-500/10 px-3 py-2 text-sm text-emerald-800 dark:text-emerald-200">Adding items to this active session as a new order.</p>}
+        <div className={cn('grid min-h-0 flex-1 grid-cols-1 overflow-hidden md:grid-cols-[minmax(0,1fr)_minmax(16rem,40%)]', session && 'max-md:block max-md:overflow-y-auto')}>
           {/* Menu Selection Column */}
-          <div inert={submitting || Boolean(pendingAttempt)} className="flex min-h-0 flex-col border-r border-border/60">
+          <div inert={submitting || Boolean(pendingAttempt)} className={cn('flex min-h-0 flex-col border-border/60 md:border-r', session && 'max-md:border-b')}>
             {/* Search and Category Filter Toolbar */}
             <div className="space-y-2.5 border-b border-border/60 bg-muted/20 p-3 sm:p-4">
               <div className="relative">
@@ -412,7 +424,7 @@ function AddItemsDialog({
             <div className="flex items-center justify-between border-b border-border/60 px-4 py-3">
               <div className="flex items-center gap-2">
                 <ShoppingBag className="size-4 text-primary" />
-                <h4 className="text-sm font-bold">Newly Selected Items</h4>
+                <h4 className="text-sm font-bold">{session ? 'New Items' : 'Newly Selected Items'}</h4>
               </div>
               <span className="rounded-full bg-primary/10 px-2 py-0.5 text-xs font-bold text-primary tabular-nums">
                 {totalQuantity} {totalQuantity === 1 ? 'item' : 'items'}
@@ -450,9 +462,9 @@ function AddItemsDialog({
             <div className="border-t border-border/60 bg-muted/20 p-4">
               <div className="mb-3 flex items-center justify-between">
                 <span className="text-xs font-medium text-muted-foreground">
-                  Additional Total
+                  {session ? 'Additional Subtotal' : 'Additional Total'}
                 </span>
-                <span className="text-base font-bold tabular-nums text-foreground">
+                <span className="whitespace-nowrap text-base font-bold tabular-nums text-foreground">
                   {formatPrice(additionalTotal, currencySymbol)}
                 </span>
               </div>
@@ -471,7 +483,7 @@ function AddItemsDialog({
                   type="button"
                   disabled={submitting || cart.length === 0}
                   onClick={handleConfirm}
-                  className="flex-[2] bg-primary text-primary-foreground hover:bg-primary/90"
+                  className="h-auto min-h-10 flex-[2] whitespace-normal bg-primary py-2 text-primary-foreground hover:bg-primary/90"
                 >
                   {submitting ? (
                     <>

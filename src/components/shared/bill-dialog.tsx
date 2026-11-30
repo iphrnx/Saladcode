@@ -6,13 +6,14 @@ import { formatCurrency } from '@/lib/constants'
 import { edgeFetch } from '@/lib/edge'
 import { Button } from '@/components/ui/button'
 import {
-  Dialog, DialogContent, DialogTitle,
+  Dialog, DialogContent, DialogDescription, DialogTitle,
 } from '@/components/ui/dialog'
 import { Separator } from '@/components/ui/separator'
 import { Download, Printer, X, Loader2, Store, Phone, Mail } from 'lucide-react'
 import { toast } from 'sonner'
 
 interface BillData {
+  refund?: { status: string; refundNumber: string; amount: number } | null
   restaurant: {
     name: string
     tagline: string | null
@@ -61,7 +62,7 @@ interface BillData {
   discount: number
   promoCode: string | null
   taxableAmount: number
-  taxBreakup: { rate: number; cgstRate: number; sgstRate: number; cgstAmount: number; sgstAmount: number; totalTax: number }
+  taxBreakup: { rate: number | null; cgstRate: number | null; sgstRate: number | null; cgstAmount: number; sgstAmount: number; totalTax: number; rates?: {rate: number | null; taxable: number; tax: number}[] }
   serviceCharge: number
   serviceRate?: number
   roundOff?: number
@@ -103,7 +104,17 @@ function esc(value: unknown): string {
  * NoBILL-000085", "TableTable 2", "Subtotal₹515.00". This builds the page from
  * the bill data with its own CSS instead, so alignment is structural.
  */
-function buildPrintHtml(bill: BillData): string {
+function taxRows(tax: BillData['taxBreakup']): [string, number][] {
+  if (!tax || tax.totalTax <= 0) return []
+  const group = (type: string, rate: number | null) => rate == null ? type : `${type} (${rate}%)`
+  return [
+    ...((tax.rates?.length ?? 0) > 1 || tax.rates?.[0]?.rate === null
+      ? tax.rates!.map(({ rate, tax }): [string, number] => [rate == null ? 'GST (historical rate unavailable)' : `GST at ${rate}%`, tax]) : []),
+    [group('CGST', tax.cgstRate), tax.cgstAmount], [group('SGST', tax.sgstRate), tax.sgstAmount],
+  ]
+}
+
+function buildPrintHtml(bill: BillData, thermal = false): string {
   const money = (n: number) => `${esc(bill.restaurant.currencySymbol)}${n.toFixed(2)}`
   const orderTypeLabel =
     bill.orderType === 'DINE_IN' ? 'Dine In' : bill.orderType === 'TAKEAWAY' ? 'Takeaway' : 'Delivery'
@@ -184,10 +195,7 @@ function buildPrintHtml(bill: BillData): string {
     `<div class="row"><span>Taxable amount</span><span class="num val">${money(bill.taxableAmount)}</span></div>`,
   )
   if (bill.taxBreakup.totalTax > 0) {
-    totalRows.push(
-      `<div class="row muted"><span>CGST (${bill.taxBreakup.cgstRate}%)</span><span class="num val">${money(bill.taxBreakup.cgstAmount)}</span></div>`,
-      `<div class="row muted"><span>SGST (${bill.taxBreakup.sgstRate}%)</span><span class="num val">${money(bill.taxBreakup.sgstAmount)}</span></div>`,
-    )
+    totalRows.push(...taxRows(bill.taxBreakup).map(([label, amount]) => `<div class="row muted"><span>${esc(label)}</span><span class="num val">${money(amount)}</span></div>`))
   }
   if (bill.serviceCharge > 0) {
     const sRate = bill.serviceRate ? ` (${bill.serviceRate}%)` : ''
@@ -260,6 +268,7 @@ function buildPrintHtml(bill: BillData): string {
     body { background: #fff; width: 100%; margin: 0; }
     .sheet { max-width: 100%; width: 100%; margin: 0; padding: 6px 8px; box-shadow: none; }
   }
+  ${thermal ? `.sheet { color:#000; width:100%; max-width:78mm; background:#fff; padding:6px; } .sheet * { color:#000 !important; background:transparent !important; } .sheet .logo { filter:grayscale(1); } .sheet col { width:auto !important; } th, td { font-size:10px; } .sheet .num { white-space:nowrap; } @page { margin:2mm; }` : ''}
 </style></head><body>
   <div class="sheet">
     <div class="head">
@@ -300,7 +309,7 @@ function buildPrintHtml(bill: BillData): string {
     </div>
 
     <hr class="rule">
-    <div class="foot">${bill.terms.map((t) => `<p>${esc(t)}</p>`).join('')}</div>
+    <div class="foot">${bill.refund?.status === 'CONFIRMED' ? `<p>Refunded separately · ${esc(bill.refund.refundNumber)}</p>` : ''}${bill.terms.map((t) => `<p>${esc(t)}</p>`).join('')}${thermal ? '<p>Powered by <strong>Restrofi</strong><br>restrofi.in</p>' : ''}</div>
   </div>
 </body></html>`
 }
@@ -358,12 +367,12 @@ function parseBillPayload(doc: any, tableHint?: { name: string; seats?: number; 
   const grandTotal = chk?.total ?? doc.totals?.total ?? +activeOrders.reduce((s: number, o: any) => s + Number(o.total || 0), 0).toFixed(2)
   const paid = chk?.paid ?? doc.totals?.paid ?? (primary?.paymentStatus === 'PAID' ? grandTotal : 0)
 
-  const taxRate = Number(doc.taxBreakup?.rate ?? tenant.taxRate ?? 5)
+  const taxRate = doc.taxBreakup?.rate == null ? null : Number(doc.taxBreakup.rate)
   const gstTotalPaise = Math.round(tax * 100)
   const cgstPaise = Math.ceil(gstTotalPaise / 2)
   const sgstPaise = gstTotalPaise - cgstPaise
-  const cgstRate = Number(doc.taxBreakup?.cgstRate ?? (taxRate / 2))
-  const sgstRate = Number(doc.taxBreakup?.sgstRate ?? (taxRate / 2))
+  const cgstRate = doc.taxBreakup?.cgstRate == null ? null : Number(doc.taxBreakup.cgstRate)
+  const sgstRate = doc.taxBreakup?.sgstRate == null ? null : Number(doc.taxBreakup.sgstRate)
   const cgstAmount = Number(doc.taxBreakup?.cgstAmount ?? +(cgstPaise / 100).toFixed(2))
   const sgstAmount = Number(doc.taxBreakup?.sgstAmount ?? +(sgstPaise / 100).toFixed(2))
   const serviceRate = Number(doc.serviceRate ?? doc.totals?.serviceRate ?? tenant.serviceCharge ?? 0)
@@ -406,6 +415,7 @@ function parseBillPayload(doc: any, tableHint?: { name: string; seats?: number; 
       cgstAmount,
       sgstAmount,
       totalTax: tax,
+      rates: doc.taxBreakup?.rates,
     },
     serviceCharge,
     serviceRate,
@@ -440,6 +450,8 @@ export function BillDialog({
   checkId,
   tableHint,
   autoPrint,
+  variant,
+  sessionTitle,
   staffActions,
 }: {
   orderId: string | null
@@ -470,10 +482,16 @@ export function BillDialog({
   tableHint?: { name: string; seats: number; area: string } | null
   /** Open the print dialog as soon as the document is loaded. */
   autoPrint?: boolean
+  variant?: 'bill' | 'receipt' | 'refund'
+  sessionTitle?: string
   staffActions?: ReactNode
 }) {
   const [bill, setBill] = useState<BillData | null>(null)
   const [loading, setLoading] = useState(false)
+  const [refundDocument, setRefundDocument] = useState<{
+    refundNumber: string; invoiceNumber: string; returnedAt: string; method: string; amount: number; tax: number;
+    restaurant: BillData['restaurant'] | null; taxBreakup?: BillData['taxBreakup']
+  } | null>(null)
 
   const loadBill = async (id: string) => {
     setLoading(true)
@@ -484,7 +502,7 @@ export function BillDialog({
       // document.
       if (checkId) {
         const res = await edgeFetch(
-          `/api/bill/check?checkId=${encodeURIComponent(checkId)}&format=document`,
+          `/api/bill/check?checkId=${encodeURIComponent(checkId)}&format=${variant === 'refund' ? 'refund-document' : 'document'}`,
           { headers },
         )
         if (!res.ok) {
@@ -493,6 +511,11 @@ export function BillDialog({
           return
         }
         const doc = await res.json()
+        if (variant === 'refund') {
+          if (doc.type === 'restaurant_refund_receipt' && doc.status === 'CONFIRMED') setRefundDocument(doc)
+          else toast.error('No confirmed refund receipt is available')
+          return
+        }
         const parsed = parseBillPayload(doc, tableHint)
         if (parsed) {
           setBill(parsed)
@@ -532,7 +555,7 @@ export function BillDialog({
       loadBill(orderId ?? '')
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, orderId, sessionToken, refreshKey, checkId])
+  }, [open, orderId, sessionToken, refreshKey, checkId, variant])
 
   // Printing means printing: the caller asked for the paper, not for the
   // preview. One shot per open — a second effect pass would print twice.
@@ -548,7 +571,7 @@ export function BillDialog({
   // A fresh open starts empty; a refreshKey bump while open does not blank
   // the bill the diner is reading.
   useEffect(() => {
-    if (!open) setBill(null)
+    if (!open) { setBill(null); setRefundDocument(null) }
   }, [open])
 
   const handlePrint = () => {
@@ -556,7 +579,7 @@ export function BillDialog({
     const w = window.open('', '_blank', 'width=900,height=1000')
     if (!w) { toast.error('Please allow popups to print'); return }
     w.document.open()
-    w.document.write(buildPrintHtml(bill))
+    w.document.write(buildPrintHtml(bill, variant === 'receipt'))
     w.document.close()
     w.focus()
     // The window is left open rather than closed after printing: closing it can
@@ -571,20 +594,42 @@ export function BillDialog({
 
   const fmtDate = (d: string) => new Date(d).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' })
 
+  if (variant === 'receipt' || variant === 'refund') return <Dialog open={open} onOpenChange={onOpenChange}>
+    <DialogContent className="flex max-h-[94dvh] flex-col p-4 sm:max-w-lg">
+      <div><DialogTitle>{variant === 'receipt' ? 'Print Receipt' : 'Refund Receipt'}</DialogTitle>
+        <DialogDescription>{sessionTitle}</DialogDescription></div>
+      {loading && <p role="status" className="text-sm text-muted-foreground">Loading document…</p>}
+      {!loading && variant === 'receipt' && bill && <iframe title="Thermal receipt preview" sandbox="" className="h-[62dvh] w-full rounded-xl border bg-white" srcDoc={buildPrintHtml(bill, true)} />}
+      {!loading && variant === 'refund' && refundDocument && <dl className="space-y-2 rounded-xl border p-4 text-sm tabular-nums">
+        {refundDocument.restaurant?.name && <div><dt>Restaurant</dt><dd className="font-bold">{refundDocument.restaurant.name}</dd></div>}
+        <div><dt>Refund Receipt</dt><dd className="font-bold">{refundDocument.refundNumber}</dd></div>
+        <div><dt>Original Invoice</dt><dd>{refundDocument.invoiceNumber}</dd></div>
+        <div><dt>Returned At</dt><dd>{fmtDate(refundDocument.returnedAt)}</dd></div>
+        <div><dt>Payment Method</dt><dd>{refundDocument.method}</dd></div>
+        <div><dt>Refunded Amount</dt><dd className="font-bold">{refundDocument.restaurant?.currencySymbol ?? ''}{refundDocument.amount.toFixed(2)}</dd></div>
+        <div><dt>Tax Included</dt><dd>{refundDocument.restaurant?.currencySymbol ?? ''}{refundDocument.tax.toFixed(2)}</dd></div>
+        {refundDocument.taxBreakup && taxRows(refundDocument.taxBreakup).map(([label, amount]) => <div key={label}><dt>{label}</dt><dd>{refundDocument.restaurant?.currencySymbol ?? ''}{amount.toFixed(2)}</dd></div>)}
+      </dl>}
+      {!loading && (variant === 'receipt' ? !bill : !refundDocument) && <p className="text-sm text-muted-foreground">This document is not available.</p>}
+      <div className="flex justify-end gap-2"><Button variant="outline" onClick={() => onOpenChange(false)}>Close</Button>
+        {variant === 'receipt' && <Button onClick={handlePrint} disabled={!bill || loading}><Printer /> Print Now</Button>}</div>
+    </DialogContent>
+  </Dialog>
+
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="sm:max-w-md max-h-[90vh] overflow-y-auto scrollbar-thin bg-white text-[#1a1d29] p-0">
-        <DialogTitle className="sr-only">Bill / Invoice</DialogTitle>
+        <DialogTitle className="sr-only">{variant === 'bill' ? 'View Bill' : 'Bill / Invoice'}</DialogTitle>
         <div className="sticky top-0 z-10 flex items-center justify-between bg-white border-b border-gray-200 px-4 py-2.5">
-          <span className="text-sm font-bold">Bill / Invoice</span>
-          <div className="flex items-center gap-1.5">
+          <div><span className="text-sm font-bold">{variant === 'bill' ? 'View Bill' : 'Bill / Invoice'}</span>{variant === 'bill' && <p className="text-xs text-gray-600">{sessionTitle}</p>}</div>
+          <div className="flex flex-wrap items-center justify-end gap-1.5">
             <Button variant="outline" size="sm" onClick={handleDownloadPDF} disabled={!bill || loading} className="h-8 text-xs">
-              <Download className="h-3.5 w-3.5 mr-1" /> PDF
+              <Download className="h-3.5 w-3.5 mr-1" /> {variant === 'bill' ? 'Download PDF' : 'PDF'}
             </Button>
             <Button variant="outline" size="sm" onClick={handlePrint} disabled={!bill || loading} className="h-8 text-xs">
-              <Printer className="h-3.5 w-3.5 mr-1" /> Print
+              <Printer className="h-3.5 w-3.5 mr-1" /> {variant === 'bill' ? 'Print Receipt' : 'Print'}
             </Button>
-            <Button variant="ghost" size="sm" onClick={() => onOpenChange(false)} className="h-8 w-8 p-0">
+            <Button variant="ghost" size="sm" aria-label="Close" onClick={() => onOpenChange(false)} className="h-8 w-8 p-0">
               <X className="h-4 w-4" />
             </Button>
           </div>
@@ -612,6 +657,7 @@ export function BillDialog({
           </div>
         )}
 
+        {bill?.refund?.status === 'CONFIRMED' && <p className="mx-4 text-xs text-amber-800">Refunded separately · {bill.refund.refundNumber}</p>}
         {bill && (
           <div className="px-5 py-4">
             {/* Header */}
@@ -746,12 +792,11 @@ export function BillDialog({
               {/* GST breakup */}
               {bill.taxBreakup.totalTax > 0 && (
                 <>
-                  <div className="flex justify-between text-[11px] text-gray-400"><span>CGST ({bill.taxBreakup.cgstRate}%)</span><span>{formatCurrency(bill.taxBreakup.cgstAmount, bill.restaurant.currencySymbol)}</span></div>
-                  <div className="flex justify-between text-[11px] text-gray-400"><span>SGST ({bill.taxBreakup.sgstRate}%)</span><span>{formatCurrency(bill.taxBreakup.sgstAmount, bill.restaurant.currencySymbol)}</span></div>
+                  {taxRows(bill.taxBreakup).map(([label, amount]) => <div key={label} className="flex justify-between text-[11px] text-gray-400"><span>{label}</span><span>{formatCurrency(amount, bill.restaurant.currencySymbol)}</span></div>)}
                 </>
               )}
               {bill.serviceCharge > 0 && (
-                <div className="flex justify-between"><span className="text-gray-500">Service Charge ({bill.serviceRate ? `${bill.serviceRate}%` : '2%'})</span><span>{formatCurrency(bill.serviceCharge, bill.restaurant.currencySymbol)}</span></div>
+                <div className="flex justify-between"><span className="text-gray-500">Service Charge{bill.serviceRate ? ` (${bill.serviceRate}%)` : ''}</span><span>{formatCurrency(bill.serviceCharge, bill.restaurant.currencySymbol)}</span></div>
               )}
               {bill.roundOff !== undefined && bill.roundOff !== 0 && (
                 <div className="flex justify-between text-[11px] text-gray-400"><span>Round Off</span><span>{bill.roundOff > 0 ? '+' : ''}{formatCurrency(bill.roundOff, bill.restaurant.currencySymbol)}</span></div>
