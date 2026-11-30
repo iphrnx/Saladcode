@@ -1,5 +1,5 @@
 export type ConfirmedRefund = { status: 'CONFIRMED'; amount: number; refundNumber: string }
-export type PendingRefund = { status: 'PENDING_CONFIRMATION'; amount: number; attemptKey?: string }
+export type PendingRefund = { status: 'PENDING_CONFIRMATION'; amount: number; attemptKey?: string; canReconcile?: boolean }
 export type IssuedCheck = {
   checkId: string
   status: string
@@ -28,7 +28,7 @@ export function canStartSessionRefund(issued: IssuedCheck | undefined, independe
     issued.payments.length !== 1) return false
   const payment = issued.payments[0]
   const available = issued.refund === null || (issued.refund?.status === 'PENDING_CONFIRMATION' &&
-    Boolean(issued.refund.attemptKey) && issued.refund.amount === payment.amount)
+    Boolean(issued.refund.attemptKey || issued.refund.canReconcile) && issued.refund.amount === payment.amount)
   return available && payment.status === 'SUCCEEDED' && ['CASH', 'UPI', 'CARD'].includes(payment.method) &&
     payment.amount > 0 && payment.amount === issued.totals.total && issued.totals.paid === issued.totals.total
 }

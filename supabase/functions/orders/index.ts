@@ -708,6 +708,7 @@ async function priceAndCommitOnce(
       items_total: +itemsTotal.toFixed(2),
       discount: +discount.toFixed(2),
       tax,
+      applied_tax_rate: Math.round(taxRate * 10000) / 100,
       service_charge: serviceCharge,
       total,
       promo_code_id: promoCodeId ?? null,
@@ -2119,7 +2120,7 @@ async function recalcOrderTotals(orderId: string, tenantId: string) {
 
   const { data: order } = await db
     .from("orders")
-    .select("tenant_id, discount, check_id")
+    .select("tenant_id, discount, check_id, applied_tax_rate")
     .eq("id", orderId)
     .eq("tenant_id", tenantId)
     .maybeSingle();
@@ -2138,7 +2139,8 @@ async function recalcOrderTotals(orderId: string, tenantId: string) {
     .eq("id", order.tenant_id)
     .maybeSingle();
 
-  const taxRate = (tenant?.tax_rate ?? 8) / 100;
+  const appliedTaxRate = order.applied_tax_rate ?? tenant?.tax_rate ?? 8;
+  const taxRate = appliedTaxRate / 100;
   const serviceRate = (tenant?.service_charge ?? 0) / 100;
   const rawDiscount = order.discount || 0;
   const discount = Math.min(rawDiscount, itemsTotal);
@@ -2153,6 +2155,7 @@ async function recalcOrderTotals(orderId: string, tenantId: string) {
       items_total: +itemsTotal.toFixed(2),
       discount: +discount.toFixed(2),
       tax,
+      applied_tax_rate: appliedTaxRate,
       service_charge: serviceCharge,
       total,
     })

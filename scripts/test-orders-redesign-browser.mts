@@ -11,7 +11,13 @@ import tailwind from '@tailwindcss/postcss'
 
 const fixture = `
 const cases = ['active','paid','cancelled','refunded'];
+const responsive = location.search.includes('responsive');
 const orders = cases.map((key, index) => ({ id:key, orderNumber:746+index, orderType:'DINE_IN', tableSessionId:key+'-session', checkId:key+'-check', tableId:'table', table:{ name:'Table 4', area:'Main Hall', seats:4 }, itemsTotal:1050, discount:0, tax:52.5, serviceCharge:21, total:1123.5, paymentMethod:'CASH', paymentStatus:index===1 || index===3 ? 'PAID' : 'UNPAID', status:['READY','COMPLETED','CANCELLED','COMPLETED'][index], createdAt:'2026-11-29T06:25:00Z', items:['Half','Full','Quarter'].map((portion, i) => ({id:key+i,name:'Matar Paneer',price:350,quantity:1,portion,status:index===2?'CANCELLED':'SERVED'})) }));
+if (responsive) {
+  orders[0].status = 'SERVED';
+  orders[0].items[0].name = 'Slow cooked extra long Matar Paneer with peppers';
+  orders[2].status = 'PENDING_ACTIVATION';
+}
 export const tableSessions = Object.fromEntries(cases.map((id,i) => [id+'-session',{ status:i===0?'ACTIVE':'ENDED', startedAt:'2026-11-29T06:20:00Z', endedAt:i===0?null:'2026-11-29T06:40:00Z' }]));
 export const checks = Object.fromEntries(orders.map((o,i) => [o.checkId,{ status:i===1||i===3?'PAID':'OPEN', invoiceNumber:i===1||i===3?'INV-'+o.orderNumber:null, total:i===2?0:o.total, paid:i===1||i===3?o.total:0, outstanding:i===0?o.total:0, subtotal:i===2?0:1050, tax:i===2?0:52.5, serviceCharge:i===2?0:21, orderCount:i===2?0:1, orderSessionIds:i===2?[]:[o.tableSessionId] }]));
 const permissions=['orders.view','orders.create','orders.cancel','payments.refund','orders.complete','payments.collect'];
@@ -73,7 +79,7 @@ const server = createServer(async (req, res) => {
 await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
 const addr = server.address() as {port: number}
 const profile = await mkdtemp(join(tmpdir(), 'saladcode-orders-chrome-'))
-const chrome = spawn(process.env.CHROME_BIN || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', ['--remote-debugging-port=0', '--no-first-run', '--no-default-browser-check', `--user-data-dir=${profile}`, 'about:blank'], { stdio: 'ignore' })
+const chrome = spawn(process.env.CHROME_BIN || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', ['--remote-debugging-port=0', '--no-first-run', '--no-default-browser-check', ...(process.env.CHROME_HEADLESS === '1' ? ['--headless=new'] : []), `--user-data-dir=${profile}`, 'about:blank'], { stdio: 'ignore' })
 const wait = async <T>(observe: () => Promise<T | null | false | undefined>): Promise<T> => {
   for (let n = 0; n < 100; n++) { const seen = await observe(); if (seen) return seen; await new Promise(r => setTimeout(r, 100)) }
   throw new Error('Timed out waiting for browser state')
@@ -95,6 +101,66 @@ try {
   })
   const js = async (expression: string) => { const r = await cdp('Runtime.evaluate', { expression, returnByValue: true }); if (r.exceptionDetails) throw new Error(JSON.stringify(r.exceptionDetails)); return r.result.value }
   await cdp('Runtime.enable')
+  if (process.argv.includes('--responsive')) {
+    await cdp('Emulation.setEmulatedMedia', { features: [{ name:'prefers-reduced-motion', value:'reduce' }] })
+    for (const [i, width] of [320, 375, 390, 640, 768, 1024, 1280].entries()) {
+      await cdp('Emulation.setDeviceMetricsOverride', { width, height: 900, deviceScaleFactor: 1, mobile: width < 768 })
+      await cdp('Page.navigate', { url: `http://127.0.0.1:${addr.port}/?responsive=${i}` })
+      await wait(() => js(`location.search === '?responsive=${i}' && document.querySelectorAll('[data-session-card]').length === 4`))
+      const result = await js(`(() => {
+        const a=document.querySelector('[data-session-card="active-session"]'), row=a.querySelector('[data-order-row]');
+        const button=row.querySelector('button[aria-controls]');
+        if (button.getAttribute('aria-expanded')!=='true') throw Error('single valid ticket did not open');
+        const panel=document.getElementById(button.getAttribute('aria-controls'));
+        const hidden=panel.querySelectorAll('li[aria-hidden=true]').length;
+        const find=(root,label)=>[...root.querySelectorAll('button')].find(b=>b.textContent.trim()===label);
+        const more=find(panel,'+1 more item'), details=find(panel,'Order details'), pay=find(a,'Complete & Pay');
+        const preservedTime=Boolean(button.querySelector('time[datetime][title]'));
+        const canvas=document.createElement('canvas'); canvas.width=canvas.height=1;
+        const ctx=canvas.getContext('2d',{willReadFrequently:true});
+        const contrast=el=>{
+          ctx.clearRect(0,0,1,1);ctx.fillStyle='white';ctx.fillRect(0,0,1,1);
+          const chain=[];for(let p=el;p;p=p.parentElement)chain.unshift(p);
+          for(const p of chain){ctx.fillStyle=getComputedStyle(p).backgroundColor;ctx.fillRect(0,0,1,1)}
+          const lum=()=>[...ctx.getImageData(0,0,1,1).data].slice(0,3).map(v=>v/255).map(v=>v<=.04045?v/12.92:((v+.055)/1.055)**2.4).reduce((l,v,j)=>l+v*[.2126,.7152,.0722][j],0);
+          const bg=lum();ctx.fillStyle=getComputedStyle(el).color;ctx.fillRect(0,0,1,1);const fg=lum();
+          return (Math.max(bg,fg)+.05)/(Math.min(bg,fg)+.05);
+        };
+        const bothThemes=el=>{const light=contrast(el);document.documentElement.classList.add('dark');const dark=contrast(el);document.documentElement.classList.remove('dark');return Math.min(light,dark)};
+        const initial={hidden, accessibleTime:preservedTime, payEnabled:!pay.disabled, payHeight:pay.clientHeight,
+          payContrast:bothThemes(pay), detailsContrast:contrast(details), moreContrast:contrast(more),
+          dueContrast:contrast(a.querySelectorAll('dl[aria-label="Bill totals"] dd')[1])};
+        more.click(); return initial;
+      })()`)
+      assert.deepEqual([result.hidden,result.accessibleTime,result.payEnabled], [1,true,true], `checkout/expansion at ${width}`)
+      assert.ok(result.payHeight >= 42, `checkout touch target at ${width}`)
+      for (const key of ['payContrast','detailsContrast','moreContrast','dueContrast']) assert.ok(result[key] >= 4.5, `${key} at ${width}: ${result[key]}`)
+      await wait(() => js(`document.querySelector('[data-order-row="active"]').innerText.includes('Show fewer items')`))
+      await js(`document.querySelector('[data-order-row="active"] button[aria-controls]').click()`)
+      await wait(() => js(`document.querySelector('[data-order-row="active"] button[aria-expanded="false"]') != null`))
+      const layout = await js(`(() => {
+        const a=document.querySelector('[data-session-card="active-session"]'), btn=a.querySelector('[data-order-row] button[aria-controls]');
+        const badge=[...btn.querySelectorAll('span')].find(e=>e.textContent.trim()==='+1' && !e.querySelector('span'));
+        const names=[...btn.querySelectorAll('span')].find(e=>e.textContent.includes('Slow cooked') && e.childElementCount===0);
+        const stats=[...a.querySelectorAll('div[title]')].filter(e=>/^(\\d+ (Order|Item)|Order Type:|Duration:)/.test(e.title));
+        const longStatus=document.querySelector('[data-order-row="cancelled"] button[aria-controls]');
+        const bounds=nodes=>nodes.every(e=>e.scrollWidth<=e.clientWidth+1);
+        return {overflow: document.documentElement.scrollWidth>innerWidth, layoutFits:bounds([a,btn,longStatus,...stats]),
+          longStatus:longStatus.innerText.includes('Awaiting Acceptance'), stats:stats.length,
+          thumbnails:[...badge.parentElement.children].slice(0,2).every(e=>Math.abs(e.getBoundingClientRect().width-32)<1),
+          preview:names.clientWidth, clamp:getComputedStyle(names).webkitLineClamp,
+          sections:document.querySelectorAll('[data-session-card]').length,
+          labels:[...document.querySelectorAll('[data-session-card]')].map(c=>c.querySelector('h3')?.textContent.trim()),
+          manualEnd:[...a.querySelectorAll('button')].some(e=>/end session/i.test(e.textContent))};
+      })()`)
+      assert.deepEqual([layout.overflow,layout.layoutFits,layout.longStatus,layout.stats,layout.thumbnails,layout.clamp,layout.sections,layout.manualEnd], [false,true,true,4,true,'2',4,false], `rendered geometry at ${width}`)
+      assert.ok(layout.preview >= 90, `item preview at ${width}: ${layout.preview}px`)
+      assert.equal(new Set(layout.labels).size, 4, `same-table sibling names at ${width}`)
+      assert.ok(layout.labels.every((label: string) => label.includes('Table 4') && label.includes('Diner')), `same-table titles at ${width}`)
+    }
+    console.log('PASS Chromium: seven widths; rendered bill/checkout contrast, long status, time, item overflow, distinct sibling sessions and no manual End Session')
+    process.exitCode = 0
+  } else {
   await cdp('Emulation.setDeviceMetricsOverride', { width: 375, height: 812, deviceScaleFactor: 1, mobile: true })
   await cdp('Page.navigate', { url: `http://127.0.0.1:${addr.port}/` })
   await wait(async () => {
@@ -227,6 +293,7 @@ try {
   assert.equal(await js('document.documentElement.scrollWidth <= innerWidth'), true)
   assert.deepEqual(await openMenu('refunded'), [['View Order Details',false],['Add Items',true],['View Bill',false],['Print Receipt',false],['Cancel Order',true],['Issue Refund',true]])
   console.log('PASS Chromium 375px and 1280px: four states, permission and menu gates, read-only details, named Add Items and cancellation, invoice receipt preview, confirmed refund, no page overflow')
+  }
 } finally {
   ws?.close(); chrome.kill(); server.close(); await rm(profile, { recursive: true, force: true }).catch(() => {})
 }

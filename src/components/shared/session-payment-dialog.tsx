@@ -91,7 +91,7 @@ export function SessionPaymentDialog({
   const [orderCount, setOrderCount] = useState(0)
   const [ordersList, setOrdersList] = useState<any[]>([])
   const [breakup, setBreakup] = useState<{
-    cgstRate: number; sgstRate: number; cgst: number; sgst: number
+    cgstRate?: number; sgstRate?: number; cgst: number; sgst: number
   } | null>(null)
   const [invoiceNumber, setInvoiceNumber] = useState<string | null>(null)
   const [paidAt, setPaidAt] = useState<Date | null>(null)
@@ -173,12 +173,11 @@ export function SessionPaymentDialog({
       const sgstPaise = gstTotalPaise - cgstPaise
       const cgst = Number(body?.totals?.cgst ?? +(cgstPaise / 100).toFixed(2))
       const sgst = Number(body?.totals?.sgst ?? +(sgstPaise / 100).toFixed(2))
-      const taxable = Math.max(0, subtotal - discount)
-      const taxRate = Number(body?.taxRate ?? body?.totals?.taxRate ?? (taxable > 0 ? +((totalTax / taxable) * 100).toFixed(1) : 5))
+      const taxRate = body?.taxRate ?? body?.totals?.taxRate
 
       setBreakup({
-        cgstRate: +(taxRate / 2).toFixed(1),
-        sgstRate: +(taxRate / 2).toFixed(1),
+        cgstRate: typeof taxRate === 'number' ? taxRate / 2 : undefined,
+        sgstRate: typeof taxRate === 'number' ? taxRate / 2 : undefined,
         cgst,
         sgst,
       })
@@ -323,12 +322,7 @@ export function SessionPaymentDialog({
     const sgstPaise = gstTotalPaise - cgstPaise
     cgst = cgst ?? +(cgstPaise / 100).toFixed(2)
     sgst = sgst ?? +(sgstPaise / 100).toFixed(2)
-    const taxable = Math.max(0, subtotal - discount)
-    const taxRate = taxable > 0 ? +((totalTax / taxable) * 100).toFixed(1) : 5
-
     setBreakup({
-      cgstRate: +(taxRate / 2).toFixed(1),
-      sgstRate: +(taxRate / 2).toFixed(1),
       cgst,
       sgst,
     })
@@ -747,8 +741,8 @@ export function SessionPaymentDialog({
                   roundOff={totals.roundOff}
                   total={totals.total}
                   due={amountToPay}
-                  cgstRate={breakup?.cgstRate}
-                  sgstRate={breakup?.sgstRate}
+                  cgstRate={breakup?.cgstRate ?? null}
+                  sgstRate={breakup?.sgstRate ?? null}
                   cgst={breakup?.cgst}
                   sgst={breakup?.sgst}
                 />
@@ -981,8 +975,8 @@ export function SessionPaymentDialog({
                   roundOff={totals?.roundOff}
                   total={totals?.total ?? 0}
                   paid={totals?.total ?? 0}
-                  cgstRate={breakup?.cgstRate}
-                  sgstRate={breakup?.sgstRate}
+                  cgstRate={breakup?.cgstRate ?? null}
+                  sgstRate={breakup?.sgstRate ?? null}
                   cgst={breakup?.cgst}
                   sgst={breakup?.sgst}
                 />

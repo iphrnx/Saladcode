@@ -62,7 +62,7 @@ interface BillData {
   discount: number
   promoCode: string | null
   taxableAmount: number
-  taxBreakup: { rate: number; cgstRate: number; sgstRate: number; cgstAmount: number; sgstAmount: number; totalTax: number }
+  taxBreakup: { rate: number | null; cgstRate: number | null; sgstRate: number | null; cgstAmount: number; sgstAmount: number; totalTax: number; rates?: {rate: number | null; taxable: number; tax: number}[] }
   serviceCharge: number
   serviceRate?: number
   roundOff?: number
@@ -104,6 +104,16 @@ function esc(value: unknown): string {
  * NoBILL-000085", "TableTable 2", "Subtotal₹515.00". This builds the page from
  * the bill data with its own CSS instead, so alignment is structural.
  */
+function taxRows(tax: BillData['taxBreakup']): [string, number][] {
+  if (!tax || tax.totalTax <= 0) return []
+  const group = (type: string, rate: number | null) => rate == null ? type : `${type} (${rate}%)`
+  return [
+    ...((tax.rates?.length ?? 0) > 1 || tax.rates?.[0]?.rate === null
+      ? tax.rates!.map(({ rate, tax }): [string, number] => [rate == null ? 'GST (historical rate unavailable)' : `GST at ${rate}%`, tax]) : []),
+    [group('CGST', tax.cgstRate), tax.cgstAmount], [group('SGST', tax.sgstRate), tax.sgstAmount],
+  ]
+}
+
 function buildPrintHtml(bill: BillData, thermal = false): string {
   const money = (n: number) => `${esc(bill.restaurant.currencySymbol)}${n.toFixed(2)}`
   const orderTypeLabel =
@@ -185,10 +195,7 @@ function buildPrintHtml(bill: BillData, thermal = false): string {
     `<div class="row"><span>Taxable amount</span><span class="num val">${money(bill.taxableAmount)}</span></div>`,
   )
   if (bill.taxBreakup.totalTax > 0) {
-    totalRows.push(
-      `<div class="row muted"><span>CGST (${bill.taxBreakup.cgstRate}%)</span><span class="num val">${money(bill.taxBreakup.cgstAmount)}</span></div>`,
-      `<div class="row muted"><span>SGST (${bill.taxBreakup.sgstRate}%)</span><span class="num val">${money(bill.taxBreakup.sgstAmount)}</span></div>`,
-    )
+    totalRows.push(...taxRows(bill.taxBreakup).map(([label, amount]) => `<div class="row muted"><span>${esc(label)}</span><span class="num val">${money(amount)}</span></div>`))
   }
   if (bill.serviceCharge > 0) {
     const sRate = bill.serviceRate ? ` (${bill.serviceRate}%)` : ''
@@ -360,12 +367,12 @@ function parseBillPayload(doc: any, tableHint?: { name: string; seats?: number; 
   const grandTotal = chk?.total ?? doc.totals?.total ?? +activeOrders.reduce((s: number, o: any) => s + Number(o.total || 0), 0).toFixed(2)
   const paid = chk?.paid ?? doc.totals?.paid ?? (primary?.paymentStatus === 'PAID' ? grandTotal : 0)
 
-  const taxRate = Number(doc.taxBreakup?.rate ?? tenant.taxRate ?? 5)
+  const taxRate = doc.taxBreakup?.rate == null ? null : Number(doc.taxBreakup.rate)
   const gstTotalPaise = Math.round(tax * 100)
   const cgstPaise = Math.ceil(gstTotalPaise / 2)
   const sgstPaise = gstTotalPaise - cgstPaise
-  const cgstRate = Number(doc.taxBreakup?.cgstRate ?? (taxRate / 2))
-  const sgstRate = Number(doc.taxBreakup?.sgstRate ?? (taxRate / 2))
+  const cgstRate = doc.taxBreakup?.cgstRate == null ? null : Number(doc.taxBreakup.cgstRate)
+  const sgstRate = doc.taxBreakup?.sgstRate == null ? null : Number(doc.taxBreakup.sgstRate)
   const cgstAmount = Number(doc.taxBreakup?.cgstAmount ?? +(cgstPaise / 100).toFixed(2))
   const sgstAmount = Number(doc.taxBreakup?.sgstAmount ?? +(sgstPaise / 100).toFixed(2))
   const serviceRate = Number(doc.serviceRate ?? doc.totals?.serviceRate ?? tenant.serviceCharge ?? 0)
@@ -408,6 +415,7 @@ function parseBillPayload(doc: any, tableHint?: { name: string; seats?: number; 
       cgstAmount,
       sgstAmount,
       totalTax: tax,
+      rates: doc.taxBreakup?.rates,
     },
     serviceCharge,
     serviceRate,
@@ -482,7 +490,7 @@ export function BillDialog({
   const [loading, setLoading] = useState(false)
   const [refundDocument, setRefundDocument] = useState<{
     refundNumber: string; invoiceNumber: string; returnedAt: string; method: string; amount: number; tax: number;
-    restaurant: BillData['restaurant'] | null
+    restaurant: BillData['restaurant'] | null; taxBreakup?: BillData['taxBreakup']
   } | null>(null)
 
   const loadBill = async (id: string) => {
@@ -600,6 +608,7 @@ export function BillDialog({
         <div><dt>Payment Method</dt><dd>{refundDocument.method}</dd></div>
         <div><dt>Refunded Amount</dt><dd className="font-bold">{refundDocument.restaurant?.currencySymbol ?? ''}{refundDocument.amount.toFixed(2)}</dd></div>
         <div><dt>Tax Included</dt><dd>{refundDocument.restaurant?.currencySymbol ?? ''}{refundDocument.tax.toFixed(2)}</dd></div>
+        {refundDocument.taxBreakup && taxRows(refundDocument.taxBreakup).map(([label, amount]) => <div key={label}><dt>{label}</dt><dd>{refundDocument.restaurant?.currencySymbol ?? ''}{amount.toFixed(2)}</dd></div>)}
       </dl>}
       {!loading && (variant === 'receipt' ? !bill : !refundDocument) && <p className="text-sm text-muted-foreground">This document is not available.</p>}
       <div className="flex justify-end gap-2"><Button variant="outline" onClick={() => onOpenChange(false)}>Close</Button>
@@ -783,8 +792,7 @@ export function BillDialog({
               {/* GST breakup */}
               {bill.taxBreakup.totalTax > 0 && (
                 <>
-                  <div className="flex justify-between text-[11px] text-gray-400"><span>CGST ({bill.taxBreakup.cgstRate}%)</span><span>{formatCurrency(bill.taxBreakup.cgstAmount, bill.restaurant.currencySymbol)}</span></div>
-                  <div className="flex justify-between text-[11px] text-gray-400"><span>SGST ({bill.taxBreakup.sgstRate}%)</span><span>{formatCurrency(bill.taxBreakup.sgstAmount, bill.restaurant.currencySymbol)}</span></div>
+                  {taxRows(bill.taxBreakup).map(([label, amount]) => <div key={label} className="flex justify-between text-[11px] text-gray-400"><span>{label}</span><span>{formatCurrency(amount, bill.restaurant.currencySymbol)}</span></div>)}
                 </>
               )}
               {bill.serviceCharge > 0 && (

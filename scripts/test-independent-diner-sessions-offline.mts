@@ -145,16 +145,19 @@ console.log("\n── 6. Frontend UI Session Grouping & Labeling ──");
   );
   check(
     "concurrent diner sessions on the same table receive distinct Diner labels",
-    ordersView.includes("multiSittingTables") &&
-    ordersView.includes("s.sessionLabel = s.latest.customerName ? `Diner: ${s.latest.customerName}` : `Diner ${idx}`")
+    ordersView.includes("s.orders.find((order) => order.customerName?.trim())") &&
+    ordersView.includes("s.sessionLabel = named ? `Diner: ${named}` : `Diner ${s.sessionId.slice(0, 6).toUpperCase()}`")
   );
   check(
-    "card title includes sessionLabel when multiple sessions exist at the table",
-    ordersView.includes("sitting.sessionLabel ? `${sitting.tableName} · ${sitting.sessionLabel}` : sitting.tableName")
+    "card title includes the table and stable session label",
+    ordersView.includes("[s.tableName, s.sessionLabel].filter(Boolean).join(' · ')") &&
+    ordersView.includes("const cardName = sittingTitle(sitting)")
   );
   check(
-    "endSitting targets endingSession without causing sibling cards to show Ending...",
-    ordersView.includes("endingSession === sitting.sessionId")
+    "Orders cannot manually end a sibling session; checkout is addressed to its own session and check",
+    !ordersView.includes('/api/table-session/end') &&
+    ordersView.includes('sessionId={paySitting?.sessionId ?? null}') &&
+    ordersView.includes('checkId={paySitting?.checkId ?? null}')
   );
 }
 

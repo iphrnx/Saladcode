@@ -119,7 +119,8 @@ export function SessionRefundDialog({ info, restaurant, issued, sessionId, close
   const [newAttempt] = useState(() => crypto.randomUUID())
   const pending = issued.refund?.status === 'PENDING_CONFIRMATION' ? issued.refund : null
   const attempt = pending ? pending.attemptKey : issued.refund === null ? newAttempt : undefined
-  const phase = pending ? 'confirm' : 'reserve'
+  const ownerRecovery = Boolean(pending?.canReconcile && !attempt)
+  const phase = ownerRecovery ? 'reconcile' : pending ? 'confirm' : 'reserve'
   const [reason, setReason] = useState('')
   const [attested, setAttested] = useState(false)
   const [reference, setReference] = useState('')
@@ -131,12 +132,17 @@ export function SessionRefundDialog({ info, restaurant, issued, sessionId, close
   const external = payment.method !== 'CASH'
   const amount = cash(info.symbol, payment.amount)
   async function submit() {
-    if (lock.current || !attempt) return
+    if (lock.current || (!attempt && !ownerRecovery)) return
     setError(''); lock.current = true; setBusy(true)
     try {
       const res = await edgeFetch('/api/bill/refund', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({
         step: phase, checkId: issued.checkId, sessionId, attemptKey: attempt,
-        ...(phase === 'reserve' ? { reason: reason.trim() } : { moneyReturned: attested, ...(external ? { externalReference: reference.trim(), returnedAt: new Date(returnedAt).toISOString() } : {}) }),
+        ...(phase === 'reserve' ? { reason: reason.trim() } : {
+          moneyReturned: attested,
+          ...(ownerRecovery ? { operatorUnavailable: attested, evidence: reason.trim() } : {}),
+          ...(external ? { externalReference: reference.trim() } : {}),
+          ...(external || ownerRecovery ? { returnedAt: new Date(returnedAt).toISOString() } : {}),
+        }),
       }) })
       const result = await res.json().catch(() => null)
       if (!res.ok) {
@@ -156,19 +162,20 @@ export function SessionRefundDialog({ info, restaurant, issued, sessionId, close
       setError(`${err instanceof Error ? err.message : 'The result is uncertain.'} Do not return the money again. Retry this same attempt or reconcile the original payment record.`)
     } finally { lock.current = false; setBusy(false) }
   }
-  return <SessionDialog title="Issue Refund" caption={`${restaurant} · ${info.title}`} icon={RotateCcw} close={close} blocked={busy}>
+  return <SessionDialog title={ownerRecovery ? 'Reconcile Refund' : 'Issue Refund'} caption={`${restaurant} · ${info.title}`} icon={RotateCcw} close={close} blocked={busy}>
     <p className={banner}><strong>Full refund only</strong><br />{phase === 'reserve' ? 'Reserve this refund before returning the money. Saladcode does not transfer funds.' : 'Confirm only after the full amount has actually been returned. Do not refund the customer a second time.'}</p>
     <dl className="rounded-xl border text-sm"><Fact label="Original Bill">{issued.invoiceNumber}</Fact><Fact label="Paid at">{when(payment.createdAt, info.timeZone)}</Fact><Fact label="Payment Method">{payment.method === 'CASH' ? 'Cash' : payment.method === 'CARD' ? 'Card' : payment.method}</Fact></dl>
     {info.orders.filter(o => !['CANCELLED', 'REJECTED'].includes(o.status)).map(order => <Ticket key={order.id} order={order} info={info} />)}
     <dl className="rounded-xl border text-sm"><Fact label="Taxes">{cash(info.symbol, issued.totals.tax)}</Fact>{issued.totals.discount > 0 && <Fact label="Discount">{cash(info.symbol, issued.totals.discount)}</Fact>}{issued.totals.serviceCharge > 0 && <Fact label="Service Charge">{cash(info.symbol, issued.totals.serviceCharge)}</Fact>}<Fact label="Full refundable amount" className="bg-primary/8">{amount}</Fact></dl>
-    {!attempt ? <p role="status" className={banner}>{issued.refund?.status === 'CONFIRMED' ? 'This refund is already confirmed.' : 'This refund cannot be resumed here. Reconcile the original payment with the staff member who reserved it. Do not return the money again.'}</p> : phase === 'reserve' ? <label className="block text-sm font-medium">Refund Reason<textarea className="mt-1 w-full rounded-lg border bg-background p-2" value={reason} disabled={busy} maxLength={200} onChange={e => setReason(e.target.value)} /></label> : <div className="space-y-2 text-sm">
-      {external && <><label className="block">Confirmed settlement reference<input className="mt-1 w-full rounded-lg border bg-background p-2" value={reference} disabled={busy} maxLength={120} onChange={e => setReference(e.target.value)} /></label>
-        <label className="block">Return time (device local time)<input className="mt-1 block max-w-full rounded-lg border bg-background p-2" type="datetime-local" step={1} value={returnedAt} disabled={busy} onChange={e => setReturnedAt(e.target.value)} /></label></>}
-      <label className="flex items-start gap-2"><input type="checkbox" className="mt-1" checked={attested} disabled={busy} onChange={e => setAttested(e.target.checked)} />{external ? 'I verified that the external refund has settled in full.' : 'I handed the full cash amount back to the customer.'}</label>
+    {!attempt && !ownerRecovery ? <p role="status" className={banner}>{issued.refund?.status === 'CONFIRMED' ? 'This refund is already confirmed.' : 'This refund cannot be resumed here. Reconcile the original payment with the staff member who reserved it. Do not return the money again.'}</p> : phase === 'reserve' ? <label className="block text-sm font-medium">Refund Reason<textarea className="mt-1 w-full rounded-lg border bg-background p-2" value={reason} disabled={busy} maxLength={200} onChange={e => setReason(e.target.value)} /></label> : <div className="space-y-2 text-sm">
+      {ownerRecovery && <label className="block">Evidence of the original return and why the operator cannot confirm<textarea className="mt-1 w-full rounded-lg border bg-background p-2" value={reason} disabled={busy} maxLength={500} onChange={e => setReason(e.target.value)} /></label>}
+      {external && <label className="block">Confirmed settlement reference<input className="mt-1 w-full rounded-lg border bg-background p-2" value={reference} disabled={busy} maxLength={120} onChange={e => setReference(e.target.value)} /></label>}
+      {(external || ownerRecovery) && <label className="block">Return time (device local time)<input className="mt-1 block max-w-full rounded-lg border bg-background p-2" type="datetime-local" step={1} value={returnedAt} disabled={busy} onChange={e => setReturnedAt(e.target.value)} /></label>}
+      <label className="flex items-start gap-2"><input type="checkbox" className="mt-1" checked={attested} disabled={busy} onChange={e => setAttested(e.target.checked)} />{ownerRecovery ? 'The original operator is unavailable or no longer authorized. I verified the full amount was already returned.' : external ? 'I verified that the external refund has settled in full.' : 'I handed the full cash amount back to the customer.'}</label>
     </div>}
     {error && <p role="alert" className={banner}>{error}</p>}
     <div className="flex flex-wrap gap-2"><Button variant="outline" className="flex-1" disabled={busy} onClick={close}>Go Back</Button>
-      {attempt && <Button variant="destructive" className="flex-1 whitespace-normal" onClick={() => void submit()} disabled={busy || (phase === 'reserve' ? !reason.trim() : !attested || (external && (!reference.trim() || !returnedAt)))}>{phase === 'reserve' ? 'Reserve Full Refund' : `Confirm Full Refund · ${amount}`}</Button>}
+      {(attempt || ownerRecovery) && <Button variant="destructive" className="flex-1 whitespace-normal" onClick={() => void submit()} disabled={busy || (phase === 'reserve' ? !reason.trim() : !attested || (external && !reference.trim()) || ((external || ownerRecovery) && !returnedAt) || (ownerRecovery && reason.trim().length < 12))}>{phase === 'reserve' ? 'Reserve Full Refund' : `Confirm Full Refund · ${amount}`}</Button>}
     </div>
   </SessionDialog>
 }

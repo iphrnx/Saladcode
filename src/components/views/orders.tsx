@@ -2471,7 +2471,7 @@ function SittingCard({
               {canRead && <DropdownMenuItem disabled={!issued} onSelect={() => onBill(sitting, 'receipt')}><Printer /> Print Receipt</DropdownMenuItem>}
               {(canCancel || canRefund) && (canRead || canAddItems) && <DropdownMenuSeparator />}
               {canCancel && <DropdownMenuItem disabled={!cancellableSessionOrders(sitting).length || paymentBusy} onSelect={onCancel} className="text-destructive"><Trash2 /> Cancel Order</DropdownMenuItem>}
-              {canRefund && <DropdownMenuItem disabled={paymentBusy || !canStartSessionRefund(issued, independentEnded(sitting))} onSelect={onRefund}><ReceiptText /> {issued?.refund?.status === 'PENDING_CONFIRMATION' && issued.refund.attemptKey ? 'Resume Refund' : 'Issue Refund'}</DropdownMenuItem>}
+              {canRefund && <DropdownMenuItem disabled={paymentBusy || !canStartSessionRefund(issued, independentEnded(sitting))} onSelect={onRefund}><ReceiptText /> {issued?.refund?.status === 'PENDING_CONFIRMATION' && issued.refund.attemptKey ? 'Resume Refund' : issued?.refund?.status === 'PENDING_CONFIRMATION' && issued.refund.canReconcile ? 'Reconcile Refund' : 'Issue Refund'}</DropdownMenuItem>}
             </DropdownMenuContent>
           </DropdownMenu>}
         </div>
