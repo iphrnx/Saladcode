@@ -598,6 +598,21 @@ serve(async (req: Request) => {
       .range(from, to);
   });
 
+  // An invoiced return is a separate event. Its original check/payment stays
+  // in gross sales in its original period. A reservation is never money out.
+  const restaurantRefunds = await fetchAllPages<{
+    check_id: string; amount: number; tax: number; method: "CASH" | "UPI" | "CARD";
+    location_id: string | null; returned_at: string;
+  }>(async (from, to) => {
+    return await db.from("restaurant_check_refunds")
+      .select("check_id, amount, tax, method, location_id, returned_at")
+      .eq("tenant_id", tenantId)
+      .gte("returned_at", rangeStart.toISOString())
+      .lt("returned_at", rangeEnd.toISOString())
+      .order("returned_at", { ascending: true }).order("check_id", { ascending: true })
+      .range(from, to);
+  });
+
   // Payment method breakdowns (Cash, UPI, Card, Other) + Refunds
   const pmStats = {
     CASH: { amount: 0, count: 0, refunds: 0, refundCount: 0 },
@@ -616,6 +631,21 @@ serve(async (req: Request) => {
 
   const voidCheckIds = new Set<string>();
   const refundDailyMap: Record<string, { amount: number; count: number }> = {};
+
+  let restaurantRefundTotal = 0;
+  let restaurantRefundTax = 0;
+  for (const refund of restaurantRefunds) {
+    if (selectedLocationId && refund.location_id !== selectedLocationId) continue;
+    const amount = Number(refund.amount);
+    restaurantRefundTotal += amount;
+    pmStats[refund.method].refunds += amount;
+    pmStats[refund.method].refundCount++;
+    restaurantRefundTax += Number(refund.tax);
+    const day = zonedDateStr(new Date(refund.returned_at), timeZone);
+    if (!refundDailyMap[day]) refundDailyMap[day] = { amount: 0, count: 0 };
+    refundDailyMap[day].amount += amount;
+    refundDailyMap[day].count++;
+  }
 
   for (const vp of voidPayments) {
     const locId = resolveEntityLocation(vp, mainCheckMap);
@@ -904,6 +934,11 @@ serve(async (req: Request) => {
     totalOrders,
     avgOrder: +avgOrder.toFixed(2),
     netSales: +netSales.toFixed(2),
+    // Only net linked post-invoice refunds against recognized revenue. Legacy
+    // reversals may already have removed a sale from the underlying gross.
+    netRevenueAfterRestaurantRefunds: +(totalRevenue - restaurantRefundTotal).toFixed(2),
+    restaurantRefundTax: +restaurantRefundTax.toFixed(2),
+    taxAfterRestaurantRefunds: +(taxCollected - restaurantRefundTax).toFixed(2),
     taxCollected,
     serviceChargeCollected,
     dailyRevenue,

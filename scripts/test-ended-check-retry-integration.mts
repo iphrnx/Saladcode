@@ -32,8 +32,8 @@ const db = createClient(rest, token, { auth: { persistSession: false, autoRefres
   return new Response(status === 204 || status === 304 ? null : stdout.slice(0, separator), { status, headers: { 'content-type': 'application/json' } })
 } } })
 
-const tenant = randomUUID(), otherTenant = randomUUID(), table = randomUUID()
-let actorTenant = tenant, permitted = true
+const tenant = randomUUID(), otherTenant = randomUUID(), table = randomUUID(), actor = randomUUID()
+let actorTenant = tenant, permitted = true, refundPermitted = true
 let route!: (req: Request) => Promise<Response>
 const stubs: Record<string, string> = {
   runtime: '',
@@ -56,8 +56,11 @@ runInNewContext(bundle.outputFiles[0].text, {
   URL, Request, Response, Headers, console,
   Deno: { serve: (handler: typeof route) => { route = handler }, env: { get: () => undefined } },
   fixture: { db, guard: (opts: { permission: string }) => {
-    assert.ok(['payments.collect', 'orders.view'].includes(opts.permission))
-    return permitted ? { ok: true, session: { tenantId: actorTenant } } : { ok: false, response: Response.json({}, { status: 403 }) }
+    assert.ok(['payments.collect', 'payments.refund', 'orders.view'].includes(opts.permission))
+    return permitted && (opts.permission !== 'payments.refund' || refundPermitted)
+      ? { ok: true, session: { tenantId: actorTenant, kind: 'staff', subjectId: opts.permission === 'payments.collect' ? null : actor,
+        permissions: refundPermitted ? ['payments.refund', 'orders.view'] : ['orders.view'] } }
+      : { ok: false, response: Response.json({}, { status: 403 }) }
   } },
 })
 const call = (path: string, init: RequestInit) => route(new Request(`${rest}/functions/v1${path.replace(/^\/api/, '')}`, init))
@@ -66,11 +69,11 @@ const snapshot = (id: string) => JSON.parse(sql(`select json_build_object('statu
     from public.check_payments p where p.check_id=c.id),
   'sequence', (select last_seq from public.check_invoice_counters where tenant_id=c.tenant_id))
   from public.table_checks c join public.table_sessions s on s.id=c.session_id where c.id='${id}'`))
-const newCheck = (ended: boolean, amount: number) => {
+const newCheck = (ended: boolean, amount: number, tax = 0) => {
   const session = randomUUID(), check = randomUUID()
   sql(`insert into public.table_sessions (id,tenant_id,table_id,status) values ('${session}','${tenant}','${table}','ACTIVE');
     insert into public.table_checks (id,tenant_id,table_id,session_id,anchor_session_id,total) values ('${check}','${tenant}','${table}','${session}','${session}',${amount});
-    insert into public.orders(tenant_id,table_id,table_session_id,check_id,status,total,items_total) values ('${tenant}','${table}','${session}','${check}','SERVED',${amount},${amount});
+    insert into public.orders(tenant_id,table_id,table_session_id,check_id,status,total,items_total,tax) values ('${tenant}','${table}','${session}','${check}','SERVED',${amount},${amount - tax},${tax});
     ${ended ? `update public.table_sessions set status='ENDED', ended_at=now() where id='${session}';` : ''}`)
   return { session, check }
 }
@@ -184,4 +187,89 @@ for (const state of ['void', 'cancelled', 'shared'] as const) {
   }
   assert.deepEqual(snapshot(check), before)
   console.log(`PASS ${state} check still refuses new payment for all methods`)
+}
+
+if (!baseline) {
+  sql(`insert into public.staff (id,tenant_id,name,employee_id,pin_hash,pin_salt) values ('${actor}','${tenant}','Fixture Cashier','refund-actor','fixture','fixture')`)
+  const refundRequest = (body: object) => call('/api/bill/refund', { method: 'POST', body: JSON.stringify(body) })
+  for (const method of ['CASH', 'UPI', 'CARD'] as const) {
+    sql(`update public.tenants set name='Issued Cafe',address='10 Issued Street',tax_rate=5 where id='${tenant}';
+      update public.tables set name='Issued table' where id='${table}';
+      insert into public.settings(tenant_id,key,value) values ('${tenant}','gstin','TEST-GSTIN'),('${tenant}','fssai','TEST-FSSAI')
+      on conflict (tenant_id,key) do update set value=excluded.value;`)
+    const { session, check } = newCheck(true, 105.01, 5.01)
+    const base = { checkId: check, sessionId: session, attemptKey: randomUUID() }
+    const reserve = { ...base, step: 'reserve', reason: 'Fixture confirmed full return' }
+    const doc = (format = 'document') => call(`/api/bill/check?checkId=${check}&format=${format}`, { method: 'GET' })
+    assert.equal((await refundRequest(reserve)).status, 409, 'unpaid check')
+    const paid = await sendEndedCheckPayment(call, createEndedCheckAttempt(check, session, method, 105.01))
+    const before = snapshot(check)
+    const beforeOrders = sql(`select jsonb_agg(to_jsonb(o) order by o.id) from public.orders o where check_id='${check}'`)
+    const original = await (await doc()).json()
+    assert.equal(original.invoiceNumber, paid.invoiceNumber)
+    assert.equal(original.invoiceIdentitySource, 'issued_snapshot')
+    assert.equal(original.restaurant.gstin, 'TEST-GSTIN')
+    assert.equal(original.restaurant.fssai, 'TEST-FSSAI')
+    assert.equal(original.restaurant.address, '10 Issued Street')
+    assert.equal(original.taxBreakup.totalTax, 5.01)
+    sql(`update public.tenants set name='Changed Cafe',address='Changed address',tax_rate=20 where id='${tenant}';
+      update public.settings set value='Changed' where tenant_id='${tenant}' and key in ('gstin','fssai');
+      update public.tables set name='Changed table' where id='${table}'`)
+    assert.deepEqual(await (await doc()).json(), original)
+    const orderId = sql(`select id from public.orders where check_id='${check}'`)
+    const orderDoc = await call(`/api/bill/${orderId}`, { method: 'GET' })
+    assert.equal(orderDoc.status, 200, await orderDoc.clone().text())
+    const { refund: _originalRefund, ...originalDocument } = original
+    assert.deepEqual(await orderDoc.json(), originalDocument, 'order-ID print links use the issued check')
+    assert.equal((await refundRequest({ ...reserve, amount: 106 })).status, 400, 'no amount override or excess')
+    assert.equal((await refundRequest({ ...reserve, sessionId: sibling.session })).status, 404, 'different independent sitting')
+    actorTenant = otherTenant
+    assert.equal((await refundRequest(reserve)).status, 404)
+    assert.equal((await doc()).status, 404)
+    actorTenant = tenant
+    refundPermitted = false
+    assert.equal((await refundRequest(reserve)).status, 403)
+    refundPermitted = true
+
+    const rival = { ...reserve, attemptKey: randomUUID() }
+    const contenders = await Promise.all([refundRequest(reserve), refundRequest(rival)])
+    assert.deepEqual(contenders.map(res => res.status).sort(), [200, 409])
+    const winnerIndex = contenders.findIndex(res => res.ok)
+    const pending = await contenders[winnerIndex].json()
+    const winningReservation = [reserve, rival][winnerIndex]
+    assert.equal(pending.status, 'PENDING_CONFIRMATION')
+    assert.equal(pending.amount, 105.01)
+    assert.equal((await doc('refund-document')).status, 404, 'reservation does not create a receipt')
+    assert.deepEqual(await (await refundRequest(winningReservation)).json(), pending, 'lost reserve response replays the reservation')
+    const resumed = await (await call(`/api/bill/check?checkId=${check}`, { method: 'GET' })).json()
+    assert.equal(resumed.refund.attemptKey, pending.attemptKey)
+    const confirm = { ...winningReservation, step: 'confirm', moneyReturned: true }
+    assert.equal((await refundRequest({ ...confirm, moneyReturned: false })).status, 400)
+    if (method !== 'CASH') assert.equal((await refundRequest(confirm)).status, 400, 'external evidence is required')
+    const evidence = method === 'CASH' ? confirm : { ...confirm, externalReference: `fixture-${randomUUID()}`, returnedAt: pending.requestedAt.slice(0, 19) + 'Z' }
+    const confirmations = await Promise.all([refundRequest(evidence), refundRequest(evidence)])
+    for (const res of confirmations) assert.equal(res.status, 200, await res.clone().text())
+    const [refund, replay] = await Promise.all(confirmations.map(res => res.json()))
+    assert.deepEqual(replay, refund)
+    assert.equal(refund.status, 'CONFIRMED')
+    assert.equal(refund.confirmationSource, method === 'CASH' ? 'STAFF_CONFIRMED_CASH' : 'STAFF_RECONCILED_EXTERNAL')
+    assert.equal(refund.invoiceNumber, paid.invoiceNumber)
+    assert.equal(refund.amount, 105.01)
+    assert.equal(refund.tax, 5.01)
+    assert.equal(refund.refundNumber, `RF-${paid.invoiceNumber}`)
+    assert.equal((await refundRequest(rival.attemptKey === pending.attemptKey ? reserve : rival)).status, 409)
+    const receipt = await (await doc('refund-document')).json()
+    assert.equal(receipt.type, 'restaurant_refund_receipt')
+    assert.equal(receipt.refundNumber, refund.refundNumber)
+    assert.equal(receipt.restaurant.gstin, 'TEST-GSTIN')
+    assert.equal(receipt.restaurant.fssai, 'TEST-FSSAI')
+    assert.equal(receipt.taxBreakup.cgstAmount + receipt.taxBreakup.sgstAmount, 5.01)
+    const { refund: invoiceRefund, ...unchangedInvoice } = await (await doc()).json()
+    assert.deepEqual(unchangedInvoice, Object.fromEntries(Object.entries(original).filter(([key]) => key !== 'refund')))
+    assert.deepEqual(invoiceRefund, refund)
+    assert.deepEqual(snapshot(check), before)
+    assert.equal(sql(`select jsonb_agg(to_jsonb(o) order by o.id) from public.orders o where check_id='${check}'`), beforeOrders)
+    assert.equal(sql(`select count(*) from public.security_logs where tenant_id='${tenant}' and action='RESTAURANT_REFUND_CONFIRMED' and meta like '%${refund.refundNumber} %'`), '1')
+    console.log(`PASS ${method}: immutable seller/tax data, isolated full return, evidence, concurrent claim and confirmation, original invoice and ledger, one receipt/audit event`)
+  }
 }

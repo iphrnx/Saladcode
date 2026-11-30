@@ -47,16 +47,30 @@ dupes=$(find supabase/migrations -name '*.sql' -exec basename '{}' \; | cut -d_ 
 for migration in supabase/migrations/*.sql; do
   if [[ "$mode" == upgrade && "${migration##*/}" == 20261128000003_* ]]; then
     sql -qc "insert into public.tenants (id,name,slug) values ('00000000-0000-4000-8000-000000000031','Upgrade sentinel','upgrade-sentinel'); insert into public.subscription_payments (tenant_id,amount,status,razorpay_payment_id) values ('00000000-0000-4000-8000-000000000031',100,'succeeded','pay_upgrade_sentinel');"
+    sql -q <<'SQL'
+insert into public.tables(id,tenant_id,name,qr_token) values
+  ('00000000-0000-4000-8000-000000000032','00000000-0000-4000-8000-000000000031','Legacy table','legacy-invoice-fixture');
+insert into public.table_sessions (id,tenant_id,table_id,status) values
+  ('00000000-0000-4000-8000-000000000033','00000000-0000-4000-8000-000000000031','00000000-0000-4000-8000-000000000032','ENDED');
+insert into public.table_checks (id,tenant_id,table_id,session_id,status,invoice_number,invoice_date,closed_at,subtotal,tax,total,paid_total) values
+  ('00000000-0000-4000-8000-000000000034','00000000-0000-4000-8000-000000000031','00000000-0000-4000-8000-000000000032','00000000-0000-4000-8000-000000000033','PAID','LEGACY-INVOICE-01','2026-11-28T00:00:00Z','2026-11-28T00:00:00Z',95,5,100,100);
+insert into public.check_payments (tenant_id,check_id,amount,method,idempotency_key) values
+  ('00000000-0000-4000-8000-000000000031','00000000-0000-4000-8000-000000000034',100,'CASH','legacy-invoice-fixture');
+SQL
   fi
   echo "APPLY ${migration##*/}"
   sql -q -1 < "$migration"
 done
 echo 'SEED'
 sql -q -1 < supabase/seed.sql
-sql -Atc "select (select count(*) from public.tables) = 4 and (select count(*) from public.menu_items) = 4 and to_regclass('public.reservations') is null" | grep -qx t
+sql -Atc "select (select count(*) from public.tables where tenant_id='a0000000-0000-0000-0000-000000000001') = 4 and (select count(*) from public.menu_items where tenant_id='a0000000-0000-0000-0000-000000000001') = 4 and to_regclass('public.reservations') is null" | grep -qx t
 if [[ "$mode" == upgrade ]]; then
   sql -Atc "select (select amount from public.subscription_payments where razorpay_payment_id='pay_upgrade_sentinel') = 100" | grep -qx t
+  sql -Atc "select invoice_identity is null and invoice_number='LEGACY-INVOICE-01' and invoice_date='2026-11-28T00:00:00Z' and subtotal=95 and tax=5 and total=100 and paid_total=100 from public.table_checks where id='00000000-0000-4000-8000-000000000034'" | grep -qx t
+  sql -Atc "select count(*)=1 and sum(amount)=100 from public.check_payments where check_id='00000000-0000-4000-8000-000000000034' and status='SUCCEEDED'" | grep -qx t
+  echo 'PASS legacy issued invoice and original payment preserved; no historical snapshot backfill'
 fi
+sql -Atc "select not has_table_privilege('anon','public.restaurant_check_refunds','SELECT') and not has_table_privilege('authenticated','public.restaurant_check_refunds','SELECT') and not has_function_privilege('authenticated','public.record_restaurant_check_refund(uuid,uuid,uuid,uuid,uuid,text,text,text,timestamptz,text)','EXECUTE') and not has_function_privilege('anon','public.record_restaurant_check_refund(uuid,uuid,uuid,uuid,uuid,text,text,text,timestamptz,text)','EXECUTE')" | grep -qx t
 sql < scripts/test-launch-integrity.sql
 sql < scripts/test-local-ordering.sql
 sql < scripts/test-local-lifecycle.sql

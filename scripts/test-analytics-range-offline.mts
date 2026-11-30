@@ -35,12 +35,18 @@ const orders = [
   { ...order('refund', '2026-11-27T12:00:00.000Z', 20, 'UPI'), payment_status: 'REFUNDED', reversed_at: '2026-11-28T10:00:00.000Z' },
   { ...order('unknown-refund', '2026-11-27T12:00:00.000Z', 99, 'UPI'), payment_status: 'REFUNDED' },
 ]
+const refundRows = [
+  { tenant_id: 'fixture', check_id: 'cash-check', method: 'CASH', amount: 100, tax: 5, location_id: 'east', returned_at: '2026-11-29T08:00:00.000Z' },
+  { tenant_id: 'fixture', check_id: 'card-check', method: 'CARD', amount: 80, tax: 4, location_id: 'west', returned_at: '2026-11-28T10:00:00.000Z' },
+  { tenant_id: 'fixture', check_id: 'pending-check', method: 'UPI', amount: 50, tax: 2, location_id: 'east', returned_at: null },
+  { tenant_id: 'other-tenant', check_id: 'other-check', method: 'CASH', amount: 222, tax: 20, location_id: 'east', returned_at: '2026-11-28T11:00:00.000Z' },
+]
 let reporting = false
 const fixture = {
   route: null as null | ((req: Request) => Promise<Response>),
   db: { from(table: string) {
     if (!reporting) assert.equal(table, 'settings', 'invalid dates should be rejected before loading analytics')
-    let rows = table === 'orders' ? orders.slice() : []
+    let rows: Row[] = table === 'orders' ? orders.slice() : table === 'restaurant_check_refunds' ? refundRows.slice() : []
     const q = {
       select: () => q, order: () => q, limit: () => q,
       eq: (key: string, value: unknown) => { rows = rows.filter(row => row[key] === value); return q },
@@ -76,10 +82,27 @@ assert.equal(data.paymentMethods.cash.amount, 100)
 assert.equal(data.paymentMethods.upi.amount, 50)
 assert.equal(data.paymentMethods.card.amount, 80)
 assert.equal(data.paymentMethods.upi.refunds, 20)
-assert.equal(data.paymentMethods.totalNet, 210)
+assert.equal(data.paymentMethods.card.refunds, 80)
+assert.equal(data.paymentMethods.totalNet, 130)
+assert.equal(data.netRevenueAfterRestaurantRefunds, 150)
+assert.equal(data.restaurantRefundTax, 4)
+assert.equal(data.taxAfterRestaurantRefunds, -4)
+assert.equal(data.discountsAndRefunds.refundCount, 2)
 const filtered = await (await fixture.route(new Request(`http://127.0.0.1${range}&location_id=east&compare=0`))).json()
 assert.equal(filtered.totalRevenue, 150)
 assert.equal(filtered.totalOrders, 2)
 assert.equal(filtered.paymentMethods.card.amount, 0)
+assert.equal(filtered.paymentMethods.card.refunds, 0)
+assert.equal(filtered.paymentMethods.upi.refunds, 20)
+assert.equal(filtered.restaurantRefundTax, 0)
 assert.equal(filtered.previousPeriod, null)
 console.log('PASS Asia/Kolkata midnight, paid_at, comparison, cancelled orders, dated reversals, method breakdown and location filter')
+
+const following = await (await fixture.route(new Request('http://127.0.0.1/analytics?from=2026-11-29&to=2026-11-29&compare=0'))).json()
+assert.equal(following.paymentMethods.cash.amount, 0)
+assert.equal(following.paymentMethods.cash.refunds, 100)
+assert.equal(following.totalRevenue, 98)
+assert.equal(following.netRevenueAfterRestaurantRefunds, -2)
+assert.equal(following.restaurantRefundTax, 5)
+assert.equal(following.discountsAndRefunds.trend[0].refunds, 100)
+console.log('PASS confirmed refunds are separate adjustments in the return period; pending and other-tenant refunds never affect totals')
