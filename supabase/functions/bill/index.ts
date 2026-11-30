@@ -4,6 +4,7 @@ import { guard, tableSession } from "../_shared/auth.ts";
 import { publishToDiner, publishToStaff } from "../_shared/realtime.ts";
 import { admin } from "../_shared/db.ts";
 import { json, preflight, subPath } from "../_shared/http.ts";
+import { hasEffectivePermission } from "../_shared/permissions.ts";
 
 /**
  * /functions/v1/bill/:orderId
@@ -166,6 +167,7 @@ async function loadCheck(tenantId: string, open: any) {
   let orderQuery = db
     .from("orders")
     .select("*, items:order_items(*)")
+    .eq("tenant_id", tenantId)
     .neq("status", "PENDING_ACTIVATION")
     .neq("status", "CANCELLED");
 
@@ -182,6 +184,7 @@ async function loadCheck(tenantId: string, open: any) {
     db
       .from("check_payments")
       .select("id, amount, method, status, created_at, note")
+      .eq("tenant_id", tenantId)
       .eq("check_id", open.id)
       .order("created_at", { ascending: true }),
     db.from("settings").select("key, value").eq("tenant_id", tenantId),
@@ -287,7 +290,8 @@ function dinerDocument(
     .reduce((s: number, p: any) => s + Number(p.amount), 0)
     .toFixed(2);
 
-  const taxRate = Number(tenant?.tax_rate ?? 0);
+  const identity = check.invoice_identity;
+  const taxRate = Number(identity ? identity.taxRate : tenant?.tax_rate ?? 0);
   const gstTotalPaise = Math.round(tax * 100);
   const cgstPaise = Math.ceil(gstTotalPaise / 2);
   const sgstPaise = gstTotalPaise - cgstPaise;
@@ -309,7 +313,7 @@ function dinerDocument(
   );
 
   return {
-    restaurant: {
+    restaurant: identity ? identity.restaurant : {
       name: tenant?.name ?? "Restaurant",
       tagline: tenant?.tagline ?? null,
       logo: tenant?.logo ?? null,
@@ -345,7 +349,8 @@ function dinerDocument(
     })),
     invoiceDate: check.invoice_date ?? check.opened_at,
     completedAt: check.closed_at,
-    table: table && table.name?.trim()
+    invoiceIdentitySource: identity ? "issued_snapshot" : "current_settings",
+    table: identity ? identity.table : table && table.name?.trim()
       ? { name: table.name.trim(), seats: Number(table.seats ?? 0), area: table.area?.trim() ?? "" }
       : null,
     orderType: orders[0]?.order_type ?? (table ? "DINE_IN" : "TAKEAWAY"),
@@ -425,6 +430,21 @@ async function getCheck(req: Request): Promise<Response> {
 
   const { check, orders, payments, gstin } = data;
   const live = orders.filter((o: any) => o.status !== "CANCELLED");
+  let fullRefund: any = null;
+  if (check.status === "PAID" && check.invoice_number) {
+    const canResume = g.ok && hasEffectivePermission(g.session.permissions ?? [], "payments.refund");
+    const { data: row, error } = await admin().from("restaurant_check_refunds")
+      .select("receipt_number, invoice_number, invoice_date, method, amount, tax, returned_at, confirmed_at, requested_at, attempt_key, actor_id, actor_kind")
+      .eq("tenant_id", tenantId).eq("check_id", check.id).maybeSingle();
+    if (error) return json(req, { error: "Could not load refund status." }, 503);
+    if (row?.confirmed_at) fullRefund = publicRestaurantRefund(row);
+    else if (row && g.ok) {
+      fullRefund = {
+        status: "PENDING_CONFIRMATION", method: row.method, amount: Number(row.amount), requestedAt: row.requested_at,
+        ...(canResume && row.actor_id === g.session.subjectId && row.actor_kind === g.session.kind ? { attemptKey: row.attempt_key } : {}),
+      };
+    }
+  }
   const isPaidCheck = check.status === "PAID" && check.total != null && Number(check.total) > 0;
   const total = isPaidCheck ? Number(check.total) : +live.reduce((s: number, o: any) => s + Number(o.total), 0).toFixed(2);
   const tax = isPaidCheck && check.tax != null ? Number(check.tax) : +live.reduce((s: number, o: any) => s + Number(o.tax), 0).toFixed(2);
@@ -444,8 +464,24 @@ async function getCheck(req: Request): Promise<Response> {
     .reduce((s: number, p: any) => s + Number(p.amount), 0)
     .toFixed(2);
 
-  if (url.searchParams.get("format") === "document") {
-    return json(req, dinerDocument(check, live, payments, gstin, data.tenant, data.table, data.fssai));
+  const format = url.searchParams.get("format");
+  if (format === "document" || format === "refund-document") {
+    const document = dinerDocument(check, live, payments, gstin, data.tenant, data.table, data.fssai);
+    if (format === "refund-document") {
+      if (fullRefund?.status !== "CONFIRMED") return json(req, { error: "No confirmed refund receipt." }, 404);
+      return json(req, {
+        type: "restaurant_refund_receipt", ...fullRefund,
+        // No seller identity can be attributed to issuance on pre-snapshot bills.
+        restaurant: check.invoice_identity ? document.restaurant : null,
+        orderNumbers: document.orderNumbers, items: document.items,
+        subtotal: document.subtotal, taxableAmount: document.taxableAmount,
+        discount: document.discount, serviceCharge: document.serviceCharge,
+        taxBreakup: check.invoice_identity ? document.taxBreakup
+          : { cgstAmount: document.taxBreakup.cgstAmount, sgstAmount: document.taxBreakup.sgstAmount, totalTax: document.taxBreakup.totalTax },
+      });
+    }
+    // The invoice still records the original payment. Refund evidence sits alongside it.
+    return json(req, { ...document, refund: fullRefund?.status === "CONFIRMED" ? fullRefund : null });
   }
 
   // Tax is the sum of what each order was charged at the time it was
@@ -456,7 +492,7 @@ async function getCheck(req: Request): Promise<Response> {
   const sgstPaise = gstTotalPaise - cgstPaise;
   const cgstAmount = +(cgstPaise / 100).toFixed(2);
   const sgstAmount = +(sgstPaise / 100).toFixed(2);
-  const taxRate = Number(data.tenant?.tax_rate ?? 5);
+  const taxRate = Number(check.invoice_identity ? check.invoice_identity.taxRate : data.tenant?.tax_rate ?? 5);
   const serviceRate = Number(data.tenant?.service_charge ?? 0);
 
   return json(req, {
@@ -472,6 +508,7 @@ async function getCheck(req: Request): Promise<Response> {
     closedAt: check.closed_at,
     invoiceNumber: check.invoice_number,
     invoiceDate: check.invoice_date,
+    refund: fullRefund,
     gstin,
     taxRate,
     serviceRate,
@@ -794,8 +831,65 @@ async function broadcastCheck(tenantId: string, checkId: string, reason: string,
   }
 }
 
+function publicRestaurantRefund(row: any) {
+  return {
+    status: "CONFIRMED", refundNumber: row.receipt_number, invoiceNumber: row.invoice_number,
+    invoiceDate: row.invoice_date, method: row.method, amount: Number(row.amount), tax: Number(row.tax),
+    returnedAt: row.returned_at, confirmedAt: row.confirmed_at,
+    confirmationSource: row.method === "CASH" ? "STAFF_CONFIRMED_CASH" : "STAFF_RECONCILED_EXTERNAL",
+  };
+}
+
+const isUuid = (value: unknown): value is string => typeof value === "string" &&
+  /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(value);
+
+async function recordFullRefund(req: Request, session: any, b: any): Promise<Response> {
+  if (!isUuid(b.checkId) || !isUuid(b.sessionId) || !isUuid(b.attemptKey) ||
+      !["reserve", "confirm"].includes(b.step) || "amount" in b || "paymentId" in b || "items" in b) {
+    return json(req, { error: "Select a valid check, session and full refund attempt." }, 400);
+  }
+
+  // This endpoint records a return, never moves money. Cash must already
+  // have been handed back; UPI/Card must already have settled externally.
+  if (b.step === "confirm" && b.moneyReturned !== true) {
+    return json(req, { error: "Confirm that the full amount was actually returned." }, 400);
+  }
+  const returnedAt = b.returnedAt ?? null;
+  if (returnedAt !== null && (typeof returnedAt !== "string" ||
+      !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/.test(returnedAt) ||
+      !Number.isFinite(Date.parse(returnedAt)))) {
+    return json(req, { error: "Provide the confirmed refund time with a timezone." }, 400);
+  }
+  if ((b.externalReference != null && (typeof b.externalReference !== "string" || b.externalReference.length > 120)) ||
+      (b.reason != null && (typeof b.reason !== "string" || b.reason.length > 200))) {
+    return json(req, { error: "Invalid refund reason or external reference." }, 400);
+  }
+
+  const { data, error } = await admin().rpc("record_restaurant_check_refund", {
+    p_tenant: session.tenantId, p_check: b.checkId, p_session: b.sessionId, p_attempt: b.attemptKey,
+    p_actor: session.subjectId, p_actor_kind: session.kind, p_step: b.step, p_reason: b.reason ?? null,
+    p_returned_at: returnedAt, p_external_reference: b.externalReference ?? null,
+  });
+  if (error) {
+    const message = String(error.message);
+    if (message.includes("REFUND_CHECK_NOT_FOUND")) return json(req, { error: "Check not found for that session." }, 404);
+    if (message.includes("REFUND_INVALID") || message.includes("REFUND_CONFIRMATION_REQUIRED")) {
+      return json(req, { error: "A valid reason, or the confirmed return time and any required external reference, is needed." }, 400);
+    }
+    if (message.includes("REFUND_") || error.code === "23505") {
+      return json(req, { error: "The payment is ineligible, already reserved or refunded, or the reference has already been recorded." }, 409);
+    }
+    console.error("Restaurant refund could not be recorded", error.code);
+    return json(req, { error: "Could not confirm the refund. Reconcile the original attempt before retrying; do not return the money again." }, 503);
+  }
+  return json(req, data.confirmed_at ? publicRestaurantRefund(data) : {
+    status: "PENDING_CONFIRMATION", attemptKey: data.attempt_key, invoiceNumber: data.invoice_number,
+    amount: Number(data.amount), method: data.method, requestedAt: data.requested_at,
+  });
+}
+
 /**
- * Reverse a cash payment before the bill is invoiced.
+ * Preserve the legacy reversal path before the bill is invoiced.
  *
  * The row is kept and marked VOID — the money going back out is a fact worth
  * recording — and the balance goes back up. Once an invoice exists this is a
@@ -807,6 +901,7 @@ async function refund(req: Request): Promise<Response> {
   if (!g.ok) return g.response;
 
   const b = await req.json().catch(() => ({} as any));
+  if (b?.step !== undefined) return await recordFullRefund(req, g.session, b);
   const paymentId = b.paymentId ? String(b.paymentId) : "";
   if (!paymentId) return json(req, { error: "paymentId is required" }, 400);
 
@@ -1109,6 +1204,20 @@ async function get(req: Request, orderId: string | null): Promise<Response> {
   // kitchen was never told to cook.
   if (order.status === "PENDING_ACTIVATION") {
     return json(req, { error: "This order is waiting for the restaurant to accept the table." }, 409);
+  }
+
+  // Older print links pass an order ID. For newly issued invoices resolve the
+  // same independent check document, not a second BILL number/live identity.
+  if (order.check_id && order.table_session_id) {
+    const { data: issued, error: issuedError } = await db.from("table_checks")
+      .select("*").eq("tenant_id", tenantId).eq("id", order.check_id)
+      .eq("session_id", order.table_session_id).eq("status", "PAID").maybeSingle();
+    if (issuedError) return json(req, { error: "Could not load issued invoice." }, 503);
+    if (issued?.invoice_identity) {
+      const data = await loadCheck(tenantId, issued);
+      return json(req, dinerDocument(issued, data.orders.filter((o: any) => o.status !== "CANCELLED"),
+        data.payments, data.gstin, data.tenant, data.table, data.fssai));
+    }
   }
 
   const tenant = Array.isArray(order.tenant) ? order.tenant[0] : order.tenant;
