@@ -29,7 +29,7 @@ import { cn } from '@/lib/utils'
 
 const STEPS = ['PENDING', 'PREPARING', 'READY', 'SERVED'] as const
 
-const CANCEL_PRESETS = [
+export const CANCEL_PRESETS = [
   'Customer changed mind',
   'Item unavailable',
   'Placed by mistake',

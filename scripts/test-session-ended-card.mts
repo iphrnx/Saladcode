@@ -127,9 +127,8 @@ console.log('\n── 4. Frontend Orders View: Session Ended Card Conversion ─
 const ordersView = readFileSync(resolve('src/components/views/orders.tsx'), 'utf8')
 
 check(
-  'sittings memo derives state = Ended when sitting is ENDED or check is settled with all orders completed',
-  ordersView.includes('(sitting.status === \'ENDED\' || Boolean(sitting.endedAt) || (isSettledCheck && allOrdersCompleted))') &&
-    ordersView.includes("? 'Ended'")
+  'sittings memo derives Ended only from authoritative ENDED status',
+  ordersView.includes("const state: 'Active' | 'Ended' = sitting?.status === 'ENDED' ? 'Ended' : 'Active'")
 )
 
 check(
@@ -140,10 +139,9 @@ check(
 )
 
 check(
-  'SittingCard computes paidOff and converts immediately to Cloche Session Ended Card',
-  ordersView.includes('const isSettledCheck = check?.status === \'PAID\' || Boolean(check?.invoiceNumber)') &&
-    ordersView.includes('isSettledEnded = !active && !onlyPendingActivation && !awaiting && paidOff') &&
-    ordersView.includes('Session Ended')
+  'SittingCard uses the completed banner only for a paid session that has ended',
+  ordersView.includes("financial.badge === 'Paid' && ended") &&
+    ordersView.includes("ended ? 'Session ended'") && !ordersView.includes('isSettledEnded')
 )
 
 check(

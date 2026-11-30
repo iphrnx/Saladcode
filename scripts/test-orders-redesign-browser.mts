@@ -1,0 +1,169 @@
+/** Exercises the real Orders React UI against loopback-only, synthetic API fixtures. */
+import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { createServer } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { build } from 'esbuild'
+import postcss from 'postcss'
+import tailwind from '@tailwindcss/postcss'
+
+const fixture = `
+const cases = ['active','paid','cancelled','refunded'];
+const orders = cases.map((key, index) => ({ id:key, orderNumber:746+index, orderType:'DINE_IN', tableSessionId:key+'-session', checkId:key+'-check', tableId:'table', table:{ name:'Table 4', area:'Main Hall', seats:4 }, itemsTotal:1050, discount:0, tax:52.5, serviceCharge:21, total:1123.5, paymentMethod:'CASH', paymentStatus:index===1 || index===3 ? 'PAID' : 'UNPAID', status:['READY','COMPLETED','CANCELLED','COMPLETED'][index], createdAt:'2026-11-29T06:25:00Z', items:['Half','Full','Quarter'].map((portion, i) => ({id:key+i,name:'Matar Paneer',price:350,quantity:1,portion,status:index===2?'CANCELLED':'SERVED'})) }));
+export const tableSessions = Object.fromEntries(cases.map((id,i) => [id+'-session',{ status:i===0?'ACTIVE':'ENDED', startedAt:'2026-11-29T06:20:00Z', endedAt:i===0?null:'2026-11-29T06:40:00Z' }]));
+export const checks = Object.fromEntries(orders.map((o,i) => [o.checkId,{ status:i===1||i===3?'PAID':'OPEN', invoiceNumber:i===1||i===3?'INV-'+o.orderNumber:null, total:i===2?0:o.total, paid:i===1||i===3?o.total:0, outstanding:i===0?o.total:0, subtotal:i===2?0:1050, tax:i===2?0:52.5, serviceCharge:i===2?0:21, orderCount:i===2?0:1, orderSessionIds:i===2?[]:[o.tableSessionId] }]));
+const permissions=['orders.view','orders.create','orders.cancel','payments.refund','orders.complete','payments.collect'];
+const refresh=async()=>{};
+const addOrUpdateOrder=()=>{};
+const menuItems=[{id:'ice',name:'Ice Cream',available:true,price:100,rating:0,reviewCount:0}];
+export const useApp=()=>({ data:{ orders, menuItems, tenant:{ id:'fixture',name:'Fixture Cafe',currencySymbol:'₹' }, tables:[], settings:{timezone:'Asia/Kolkata'}, permissions:location.search.includes('restricted')?['orders.view']:permissions }, tableSessions, checks, refresh, addOrUpdateOrder });
+export const edgeUrl = path => new URL(path,location.href).href;
+export const useSearchParams = () => new URLSearchParams(location.search);
+window.fixtureRequests=[];
+export const edgeFetch = async (path, options) => {
+  const url=new URL(path,location.href); const checkId=url.searchParams.get('checkId');
+  if (options?.method === 'POST') {
+    const body=JSON.parse(options.body); window.fixtureRequests.push({path:url.pathname,body});
+    if (url.pathname === '/api/orders') return Response.json({...orders[0],id:'new-order',orderNumber:820,status:'PENDING'});
+    if (url.pathname === '/api/orders/active/cancel') return Response.json({order:{...orders[0],status:'CANCELLED'}});
+    if (url.pathname === '/api/bill/refund') return Response.json(body.step==='reserve'?{status:'PENDING_CONFIRMATION',attemptKey:body.attemptKey,amount:1123.5}:{status:'CONFIRMED',refundNumber:'RF-747',amount:1123.5});
+    return new Response('{}',{status:404});
+  }
+  if (!checkId || !checks[checkId]) return new Response('{}',{status:404});
+  const c=checks[checkId], refund=checkId==='refunded-check'?{status:'CONFIRMED',amount:1123.5,refundNumber:'RF-749'}:null;
+  const order=orders.find(o=>o.checkId===checkId);
+  const restaurant={name:'Fixture Cafe',address:'Fixture Lane',currencySymbol:'₹',gstin:'FIXTURE-GSTIN',fssai:'FIXTURE-FSSAI'};
+  if (url.searchParams.get('format') === 'document') return Response.json({restaurant,billNumber:c.invoiceNumber,invoiceNumber:c.invoiceNumber,invoiceDate:'2026-11-29T06:40:00Z',orderNumber:order.orderNumber,orderType:order.orderType,table:order.table,items:order.items.map(i=>({...i,unitPrice:i.price,total:i.price})),subtotal:1050,taxableAmount:1050,discount:0,taxBreakup:{cgstRate:2.5,sgstRate:2.5,cgstAmount:26.25,sgstAmount:26.25,totalTax:52.5},serviceCharge:21,grandTotal:1123.5,paymentStatus:'PAID',paymentMethod:'CASH',terms:['Thank you!'],refund});
+  return Response.json({checkId,status:c.status,invoiceNumber:c.invoiceNumber,invoiceDate:'2026-11-29T06:40:00Z',closedAt:'2026-11-29T06:40:00Z', refund, totals:{...c,discount:0},payments:[{status:'SUCCEEDED',amount:1123.5,method:'CASH',createdAt:'2026-11-29T06:40:00Z'}]});
+};`
+const bundled = await build({ stdin: { contents: `import {createRoot} from 'react-dom/client';import {OrdersView} from './src/components/views/orders';createRoot(document.getElementById('root')).render(<OrdersView />)`, loader: 'tsx', resolveDir: process.cwd() }, bundle: true, jsx: 'automatic', write: false, define: { 'process.env': '{}' }, plugins: [{ name: 'local-fixtures', setup(plugin) {
+  plugin.onResolve({ filter: /^(?:@\/(?:components\/app\/data-context|lib\/edge)|next\/navigation)$/ }, () => ({ path: 'fixture', namespace: 'test' }))
+  plugin.onLoad({ filter: /^fixture$/, namespace: 'test' }, () => ({ contents: fixture }))
+} }] })
+const css = await postcss([tailwind({ base: process.cwd() })]).process(await readFile('src/app/globals.css', 'utf8'), { from: 'src/app/globals.css' })
+const server = createServer((req, res) => {
+  if (req.url === '/ui.js') { res.setHeader('Content-Type', 'text/javascript'); res.end(bundled.outputFiles[0].text) }
+  else if (req.url === '/ui.css') { res.setHeader('Content-Type', 'text/css'); res.end(css.css) }
+  else { res.setHeader('Content-Type', 'text/html'); res.end('<meta charset="utf-8"><meta name="viewport" content="width=device-width"><link rel="stylesheet" href="/ui.css"><div id="root"></div><script src="/ui.js"></script>') }
+})
+await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+const addr = server.address() as {port: number}
+const profile = await mkdtemp(join(tmpdir(), 'saladcode-orders-chrome-'))
+const chrome = spawn(process.env.CHROME_BIN || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', ['--remote-debugging-port=0', '--no-first-run', '--no-default-browser-check', `--user-data-dir=${profile}`, 'about:blank'], { stdio: 'ignore' })
+const wait = async <T>(observe: () => Promise<T | null | false | undefined>): Promise<T> => {
+  for (let n = 0; n < 100; n++) { const seen = await observe(); if (seen) return seen; await new Promise(r => setTimeout(r, 100)) }
+  throw new Error('Timed out waiting for browser state')
+}
+let ws: WebSocket | undefined
+try {
+  const port = await wait(async () => (await readFile(join(profile, 'DevToolsActivePort'), 'utf8').catch(() => '')).split('\n')[0])
+  const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json() as {type: string; webSocketDebuggerUrl: string}[]
+  ws = new WebSocket(targets.find(t => t.type === 'page')!.webSocketDebuggerUrl)
+  await new Promise<void>((resolve, reject) => { ws!.onopen = () => resolve(); ws!.onerror = reject })
+  let id = 0
+  const pending = new Map<number, (r: any) => void>()
+  const browserErrors: string[] = []
+  ws.onmessage = e => { const msg = JSON.parse(String(e.data)); if (msg.method === 'Runtime.exceptionThrown') browserErrors.push(msg.params.exceptionDetails.exception?.description ?? msg.params.exceptionDetails.text); pending.get(msg.id)?.(msg); pending.delete(msg.id) }
+  const cdp = (method: string, params = {}) => new Promise<any>((resolve, reject) => {
+    const request = ++id
+    const timeout = setTimeout(() => { pending.delete(request); reject(new Error(`Timed out: ${method}`)) }, 5000)
+    pending.set(request, msg => { clearTimeout(timeout); if (msg.error) reject(new Error(msg.error.message)); else resolve(msg.result) }); ws!.send(JSON.stringify({ id: request, method, params }))
+  })
+  const js = async (expression: string) => { const r = await cdp('Runtime.evaluate', { expression, returnByValue: true }); if (r.exceptionDetails) throw new Error(JSON.stringify(r.exceptionDetails)); return r.result.value }
+  await cdp('Runtime.enable')
+  await cdp('Emulation.setDeviceMetricsOverride', { width: 375, height: 812, deviceScaleFactor: 1, mobile: true })
+  await cdp('Page.navigate', { url: `http://127.0.0.1:${addr.port}/` })
+  await wait(async () => {
+    if (browserErrors.length) throw new Error(browserErrors.join('\n'))
+    return js(`document.querySelectorAll('[data-session-card]').length===4 && document.body.innerText.includes('Refund Completed')`)
+  })
+  const text = (id: string, selector: string) => js(`document.querySelector('[data-session-card="${id}-session"] ${selector}').innerText`)
+  assert.match(await text('active', '[aria-label="Bill totals"]'), /^Total\s+₹1,123\.50\s+Due\s+₹1,123\.50\s+(?:Payment status\s+)?Due$/)
+  assert.match(await text('paid', '[aria-label="Bill totals"]'), /Paid\s+₹1,123\.50/)
+  assert.match(await text('cancelled', '[aria-label="Bill totals"]'), /Due\s+₹0\.00[\s\S]+Cancelled/)
+  assert.match(await text('refunded', '[aria-label="Bill totals"]'), /Refunded\s+₹1,123\.50/)
+  assert.equal(await js(`document.querySelector('[data-session-card="active-session"] button[disabled]')?.innerText`), 'Complete & Pay')
+  const click = async (target: string) => {
+    const p = await wait(() => js(`(() => { const el=${target};if(!el)return null;const layer=el.closest('[role=dialog],[role=menu]');if(layer?.getAnimations().some(a=>a.playState==='running'))return null;el.scrollIntoView({block:'center',behavior:'instant'});const b=el.getBoundingClientRect();const x=b.x+b.width/2,y=b.y+b.height/2;return el.contains(document.elementFromPoint(x,y))?{x,y}:null; })()`)).catch(async () => {
+      const state = await js(`Array.from(document.querySelectorAll('[role=dialog] button')).map(b=>[b.innerText,b.getAttribute('aria-label'),b.disabled,b.getBoundingClientRect().toJSON()])`)
+      throw new Error('Control not clickable: ' + target + '\n' + JSON.stringify(state))
+    })
+    await cdp('Input.dispatchMouseEvent', { type:'mouseMoved', ...p })
+    for (const [type, buttons] of [['mousePressed',1],['mouseReleased',0]]) await cdp('Input.dispatchMouseEvent',{ type,...p,buttons,button:'left',clickCount:1 })
+  }
+  const textTarget = (selector: string, label: string) => `Array.from(document.querySelectorAll(${JSON.stringify(selector)})).find(x=>x.textContent.replace(/\\s+/g,' ').trim()===${JSON.stringify(label)})`
+  const openMenu = async (key = 'active') => {
+    const trigger = `document.querySelector('[data-session-card="${key}-session"] button[aria-label="More session actions"]')`
+    await wait(() => js(`!document.querySelector('[role=dialog],[role=menu]') && Boolean(${trigger})`))
+    await js(`${trigger}.focus({preventScroll:true})`)
+    for (const type of ['keyDown', 'keyUp']) await cdp('Input.dispatchKeyEvent', { type, key: 'ArrowDown', code: 'ArrowDown', windowsVirtualKeyCode: 40 })
+    await wait(() => js(`${trigger}.getAttribute('aria-expanded')==='true' && document.querySelectorAll('[role=menu][data-state=open] [role=menuitem]').length`))
+    return js(`Array.from(document.querySelectorAll('[role=menuitem]')).map(e=>[e.innerText,e.hasAttribute('data-disabled')])`)
+  }
+  const inDialog = (label: string) => wait(async () => {
+    if (browserErrors.length) throw new Error(browserErrors.join('\n'))
+    return js(`Array.from(document.querySelectorAll('[role=dialog]')).some(el=>el.innerText.includes(${JSON.stringify(label)}))`)
+  }).catch(async error => { throw new Error(`Dialog label ${label}: ${await js(`Array.from(document.querySelectorAll('[role=dialog]')).map(e=>e.innerText).join('|')`)}\n${error}`) })
+  const closeDialog = async () => {
+    for (const type of ['keyDown', 'keyUp']) await cdp('Input.dispatchKeyEvent', { type, key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
+    await wait(() => js(`!document.querySelector('[role=dialog]')`))
+  }
+  assert.deepEqual(await openMenu(), [['View Order Details',false],['Add Items',false],['View Bill',true],['Print Receipt',true],['Cancel Order',false],['Issue Refund',true]])
+  await click(textTarget('[role=menuitem]', 'View Order Details'))
+  await inDialog('Billing Summary')
+  assert.equal(await js(`Array.from(document.querySelectorAll('[role=dialog] button')).every(b=>b.innerText.trim()==='Close')`), true)
+  await closeDialog()
+  await openMenu()
+  await click(textTarget('[role=menuitem]', 'Add Items'))
+  await inDialog('Additional Subtotal')
+  // Seed one cart line through the existing menu control. The following native
+  // click still verifies that the confirmation control is reachable on mobile.
+  await js(`document.querySelector('[role=dialog] button[aria-label="Add Ice Cream to cart"]').click()`)
+  await wait(() => js(`!${textTarget('[role=dialog] button', 'Confirm & Add Items')}?.disabled`))
+  await click(textTarget('[role=dialog] button', 'Confirm & Add Items'))
+  await wait(() => js(`window.fixtureRequests.some(r=>r.path==='/api/orders')`))
+  const orderRequest = await js(`window.fixtureRequests.find(r=>r.path==='/api/orders').body`)
+  assert.equal(orderRequest.tableSessionId, 'active-session')
+  assert.equal(orderRequest.tableId, 'table')
+  assert.ok(orderRequest.idempotencyKey)
+  assert.equal(orderRequest.items[0].quantity, 1)
+  await wait(() => js(`!document.querySelector('[role=dialog]')`))
+  await openMenu()
+  await click(textTarget('[role=menuitem]', 'Cancel Order'))
+  await inDialog('Cancellation Reason')
+  await click(`document.querySelector('[role=dialog] button[aria-pressed="false"]')`)
+  await click(textTarget('[role=dialog] button', 'Confirm Cancellation'))
+  await wait(() => js(`window.fixtureRequests.some(r=>r.path==='/api/orders/active/cancel') && !document.querySelector('[role=dialog]')`))
+  await openMenu('paid')
+  await click(textTarget('[role=menuitem]', 'Print Receipt'))
+  await wait(() => js(`document.querySelector('iframe[title="Thermal receipt preview"]')?.srcdoc.includes('INV-747')`))
+  assert.equal(await js(`document.querySelector('iframe').srcdoc.includes('FIXTURE-FSSAI') && document.querySelector('iframe').srcdoc.includes('restrofi.in')`), true)
+  await closeDialog()
+  await openMenu('paid')
+  await click(textTarget('[role=menuitem]', 'Issue Refund'))
+  await inDialog('Full refundable amount')
+  await click(`document.querySelector('[role=dialog] textarea')`)
+  await cdp('Input.insertText', {text:'Fixture return'})
+  await click(textTarget('[role=dialog] button', 'Reserve Full Refund'))
+  await inDialog('I handed the full cash amount back')
+  assert.equal(await js(`window.fixtureRequests.filter(r=>r.path==='/api/bill/refund').length`), 1)
+  assert.equal(await js(`Array.from(document.querySelectorAll('[role=dialog] button')).find(x=>x.innerText.includes('Confirm Full Refund')).disabled`), true)
+  await click(`document.querySelector('[role=dialog] input[type=checkbox]')`)
+  await click(`Array.from(document.querySelectorAll('[role=dialog] button')).find(x=>x.innerText.includes('Confirm Full Refund'))`)
+  await wait(() => js(`document.querySelector('[data-session-card="paid-session"]').innerText.includes('Refund Completed')`))
+  assert.equal(await js(`window.fixtureRequests.filter(r=>r.path==='/api/bill/refund')[0].body.attemptKey === window.fixtureRequests.filter(r=>r.path==='/api/bill/refund')[1].body.attemptKey`), true)
+  assert.equal(await js('document.documentElement.scrollWidth <= innerWidth'), true)
+  await cdp('Page.navigate', { url: `http://127.0.0.1:${addr.port}/?restricted` })
+  await wait(() => js(`document.querySelectorAll('[data-session-card]').length===4`))
+  assert.deepEqual(await openMenu(), [['View Order Details',false],['View Bill',true],['Print Receipt',true]])
+  await cdp('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false })
+  await cdp('Page.navigate', { url: `http://127.0.0.1:${addr.port}/?desktop` })
+  await wait(() => js(`document.querySelectorAll('[data-session-card]').length===4 && document.body.innerText.includes('Refund Completed')`))
+  assert.equal(await js('document.documentElement.scrollWidth <= innerWidth'), true)
+  assert.deepEqual(await openMenu('refunded'), [['View Order Details',false],['Add Items',true],['View Bill',false],['Print Receipt',false],['Cancel Order',true],['Issue Refund',true]])
+  console.log('PASS Chromium 375px and 1280px: four states, permission and menu gates, read-only details, named Add Items and cancellation, invoice receipt preview, confirmed refund, no page overflow')
+} finally {
+  ws?.close(); chrome.kill(); server.close(); await rm(profile, { recursive: true, force: true }).catch(() => {})
+}
