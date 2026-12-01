@@ -47,8 +47,12 @@ export function sittingBillAmounts(
   if (check && !sharedBill) {
     return { sharedBill, isSettledCheck, total: check.total, paid: check.paid, due: isSettledCheck ? 0 : Math.max(0, check.outstanding) }
   }
+  // Older summaries may omit ownership. With no collected money and all
+  // visible orders unpaid, there is nothing to allocate across sittings.
+  const unallocatedButUnpaid = check?.orderSessionIds === undefined && check?.paid === 0 &&
+    onTheBill.every(o => o.paymentStatus === 'UNPAID')
   const paid = sharedBill
-    ? (isSettledCheck ? localTotal : null)
+    ? (isSettledCheck ? localTotal : unallocatedButUnpaid ? 0 : null)
     : +onTheBill.reduce((n, o) => n + (o.paymentStatus === 'PAID' ? o.total : 0), 0).toFixed(2)
   return { sharedBill, isSettledCheck, total: localTotal, paid, due: paid === null ? null : +Math.max(0, localTotal - paid).toFixed(2) }
 }

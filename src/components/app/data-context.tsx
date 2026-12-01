@@ -832,6 +832,10 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
                   p.total !== cur.total ||
                   p.paid !== cur.paid ||
                   p.outstanding !== cur.outstanding ||
+                  p.orderCount !== cur.orderCount ||
+                  (p.orderSessionIds === undefined) !== (cur.orderSessionIds === undefined) ||
+                  p.orderSessionIds?.length !== cur.orderSessionIds?.length ||
+                  p.orderSessionIds?.some(id => !cur.orderSessionIds?.includes(id)) ||
                   p.invoiceNumber !== cur.invoiceNumber
                 ) {
                   changed = true
@@ -934,7 +938,7 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
         const ord = msg?.payload?.order
         if (ord?.id) {
           recentBroadcastOrderIds.set(ord.id, Date.now())
-          addOrUpdateOrder(ord, false, { force: true })
+          addOrUpdateOrder(ord)
         } else {
           void runDeltaSync()
         }

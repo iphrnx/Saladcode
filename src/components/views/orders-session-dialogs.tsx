@@ -17,7 +17,7 @@ const banner = 'rounded-xl border border-destructive/20 bg-destructive/8 p-3 tex
 
 type SessionInfo = {
   title: string; area: string | null; startedAt: string; typeLabel: string; status?: string;
-  itemCount: number; orders: Order[]; symbol: string; timeZone: string
+  counts: { orders: number; items: number }; orders: Order[]; symbol: string; timeZone: string
 }
 
 function SessionDialog({ title, caption, icon: Icon, close, blocked, children }: {
@@ -67,7 +67,7 @@ export function SessionDetailsDialog({ info, financial, amounts, close, refundRe
       <h3 className="flex items-center justify-between gap-2 rounded-t-xl bg-primary/7 px-3 py-2 font-bold">Session Information
         {info.status === 'ENDED' ? <span className="text-destructive">Session ended</span> : info.status === 'ACTIVE' ? <span className="text-emerald-700 dark:text-emerald-300">Active</span> : null}
       </h3>
-      <dl><Fact label="Location">{info.area || '—'}</Fact><Fact label="Order Type">{info.typeLabel}</Fact><Fact label="Started At">{when(info.startedAt, info.timeZone)}</Fact><Fact label="Orders / Items">{info.orders.length} Orders / {info.itemCount} Items</Fact></dl>
+      <dl><Fact label="Location">{info.area || '—'}</Fact><Fact label="Order Type">{info.typeLabel}</Fact><Fact label="Started At">{when(info.startedAt, info.timeZone)}</Fact><Fact label="Orders / Items">{info.counts.orders} Orders / {info.counts.items} Items</Fact></dl>
     </section>
     {info.orders.map(order => <Ticket key={order.id} info={info} order={order} />)}
     <section className="rounded-xl border text-sm"><h3 className="rounded-t-xl bg-primary/7 px-3 py-2 font-bold">Billing Summary</h3>

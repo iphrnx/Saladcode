@@ -51,6 +51,7 @@ jobs:
           "$CHROME_BIN" --version
           ./node_modules/.bin/tsx scripts/test-ordercard-responsive-regressions.mts
           ./node_modules/.bin/tsx scripts/test-orders-redesign-browser.mts
+          TEST_INLINE_ORDERS=1 ./node_modules/.bin/tsx scripts/test-orders-redesign-browser.mts
   migration-rehearsal:
     runs-on: ubuntu-latest
     timeout-minutes: 15

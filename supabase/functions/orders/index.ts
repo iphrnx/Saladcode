@@ -1561,11 +1561,7 @@ async function cancelOrder(req: Request, id: string): Promise<Response> {
   if (currentOrder.payment_status === "PAID") {
     return json(req, { error: "This order is already paid. Please issue a refund before cancelling." }, 409);
   }
-  if (currentOrder.status === "CANCELLED") {
-    return json(req, { ok: true, status: "CANCELLED", already_cancelled: true });
-  }
-
-  const { data: result, error: txError } = await db.rpc("cancel_order_tx", {
+  const { data: result, error: txError } = await db.rpc("cancel_order_and_close_sitting", {
     p_tenant: g.session.tenantId,
     p_order_id: id,
     p_actor: actor,
@@ -1614,15 +1610,22 @@ async function cancelOrder(req: Request, id: string): Promise<Response> {
   const order = fresh ? mapOrder(fresh) : null;
 
   if (order) {
+    const sessionToken = await sessionTokenFor(order);
     await publishOrderEvent({
       type: "ORDER_UPDATED",
       tenantId: g.session.tenantId,
       order,
-      sessionToken: await sessionTokenFor(order),
+      sessionToken,
     });
+    if (result?.session_ended_at) {
+      const ended = { sessionId: order.tableSessionId, tableId: order.tableId,
+        status: "ENDED", endedAt: result.session_ended_at };
+      await publishToStaff(g.session.tenantId, "SESSION_ENDED", ended);
+      if (sessionToken) publishToDiner(sessionToken, "SESSION_ENDED", ended);
+    }
   }
 
-  return json(req, { ok: true, status: "CANCELLED", order, result });
+  return json(req, { ok: true, status: "CANCELLED", order, result, already_cancelled: result?.already_cancelled });
 }
 
 async function update(req: Request, id: string | null): Promise<Response> {

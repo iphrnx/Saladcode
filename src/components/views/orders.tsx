@@ -157,10 +157,6 @@ type Sitting = {
   sessionStatus?: string
   historicalTotal: number
   discount: number
-  /** Distinct lines on the bill. */
-  itemCount: number
-  /** Sum of those lines' quantities. */
-  qtyCount: number
   /**
    * Orders still to be served: Pending, Preparing or Ready.
    *
@@ -248,6 +244,7 @@ export function OrdersView() {
   }, [data?.menuItems])
   const { handleAction } = useAccessDenied()
   const [statusFilter, setStatusFilter] = useState<string>('all')
+  const [transitionedSittings, setTransitionedSittings] = useState<string[]>([])
   const [typeFilter, setTypeFilter] = useState<string>('all')
   const [search, setSearch] = useState('')
   const [payOrder, setPayOrder] = useState<Order | null>(null)
@@ -495,11 +492,6 @@ export function OrdersView() {
         sessionStatus: sitting?.status,
         historicalTotal: rows.reduce((n, o) => n + o.total, 0),
         discount: onTheBill.reduce((n, o) => n + o.discount, 0),
-        itemCount: onTheBill.reduce((n, o) => n + o.items.length, 0),
-        qtyCount: onTheBill.reduce(
-          (n, o) => n + o.items.reduce((q, it) => q + it.quantity, 0),
-          0,
-        ),
         pendingToServe: rows.filter((o) =>
           ['PENDING', 'PREPARING', 'READY'].includes(o.status),
         ).length,
@@ -606,6 +598,7 @@ export function OrdersView() {
         if (typeFilter !== 'all' && s.orderType !== typeFilter) return false
         if (
           statusFilter !== 'all' &&
+          !transitionedSittings.includes(s.key) &&
           !s.orders.some(
             (o) => (o.status === 'PENDING_ACTIVATION' ? 'PENDING' : o.status) === statusFilter,
           )
@@ -627,7 +620,7 @@ export function OrdersView() {
       .sort(
         (a, b) => new Date(b.latest.createdAt).getTime() - new Date(a.latest.createdAt).getTime(),
       )
-  }, [sittings, statusFilter, typeFilter, search])
+  }, [sittings, statusFilter, typeFilter, search, transitionedSittings])
 
   const issuedIds = filtered.filter(s => s.checkId && !s.sharedBill && checks[s.checkId]?.status === 'PAID' && checks[s.checkId]?.invoiceNumber)
     .map(s => s.checkId).join(',')
@@ -676,7 +669,7 @@ export function OrdersView() {
   }
   const sessionInfo = (s: Sitting) => ({ title: sittingTitle(s), area: s.area,
     startedAt: s.startedAt, typeLabel: ORDER_TYPE_LABEL[s.orderType] ?? s.orderType, status: s.sessionStatus,
-    itemCount: sittingCounts(s).items, orders: s.orders, symbol: cs, timeZone: restaurantTimeZone })
+    counts: sittingCounts(s), orders: s.orders, symbol: cs, timeZone: restaurantTimeZone })
 
   /**
    * The board a role gets.
@@ -748,6 +741,7 @@ export function OrdersView() {
         tickets.push({
           key: o.id,
           order: o,
+          kotNumber: o.items[0]?.kotNumber,
           isMultiKot: false,
         })
       } else {
@@ -866,6 +860,7 @@ export function OrdersView() {
     busyRef.current = busyKey
     setBusy(busyKey)
     const retrySettlement = order.status === 'COMPLETED' && status === 'COMPLETED' && !method && !kotNumber
+    const confirmFirst = !kotNumber && !method && ['PREPARING', 'READY', 'SERVED'].includes(status)
     // Optimistic: the card moves now and the button stops spinning as soon as
     // the server confirms — not after a whole-app reload, which is what the
     // old `await refresh()` made the cashier watch. The payment fields ride
@@ -880,8 +875,8 @@ export function OrdersView() {
       updatedAt: new Date().toISOString(),
       ...(method ? { paymentMethod: method, paymentStatus: 'PAID' } : {}),
     }
-    if (!retrySettlement) addOrUpdateOrder(optimisticUpdatedOrder, false, { force: true })
-    if (!retrySettlement && detailOrderId === order.id) {
+    if (!retrySettlement && !confirmFirst) addOrUpdateOrder(optimisticUpdatedOrder, false, { force: true })
+    if (!retrySettlement && !confirmFirst && detailOrderId === order.id) {
       setFallbackDetailOrder(optimisticUpdatedOrder)
     }
     try {
@@ -907,7 +902,7 @@ export function OrdersView() {
       await failIfNotOk(res, 'the order')
       const confirmed = await res.json()
       // The authoritative row replaces the optimistic one.
-      addOrUpdateOrder(confirmed, false, { force: true })
+      addOrUpdateOrder(confirmed, false, { force: !confirmFirst })
       if (detailOrderId === order.id) {
         setFallbackDetailOrder(confirmed)
       }
@@ -920,13 +915,20 @@ export function OrdersView() {
       )
       return true
     } catch (e) {
-      // Roll back the optimistic move — the card returns to the status the
-      // database actually holds, and the next sync keeps it there.
-      addOrUpdateOrder(order, false, { force: true })
-      if (detailOrderId === order.id) {
-        setFallbackDetailOrder(order)
-      }
       handleAction(e, 'the order')
+      if (confirmFirst) {
+        // The write might have succeeded, or another client may have advanced it.
+        // Keep the last confirmed status if the scoped read is also unavailable.
+        try {
+          const fresh = await edgeFetch(`/api/orders/${order.id}`, {
+            headers: { 'x-tenant-id': tenant.id }, cache: 'no-store',
+          })
+          if (fresh.ok) addOrUpdateOrder(await fresh.json())
+        } catch { /* Realtime/delta sync will reconcile on reconnect. */ }
+      } else {
+        addOrUpdateOrder(order, false, { force: true })
+        if (detailOrderId === order.id) setFallbackDetailOrder(order)
+      }
       return false
     } finally {
       busyRef.current = null
@@ -1003,7 +1005,7 @@ export function OrdersView() {
                 <button
                   key={tab.key}
                   data-active={active}
-                  onClick={() => setStatusFilter(tab.key)}
+                  onClick={() => { setStatusFilter(tab.key); setTransitionedSittings([]) }}
                   className={cn(
                     'flex shrink-0 items-center rounded-full border border-border/70 py-1.5 font-semibold whitespace-nowrap transition-colors md:px-3.5 md:text-xs',
                     sittingBoard ? 'gap-0.5 px-1.5 text-[11px] sm:gap-1 sm:px-2' : 'gap-1.5 px-3 text-[11.5px]',
@@ -1105,7 +1107,16 @@ export function OrdersView() {
                   else toast.error('This payment is not available for a full refund.')
                 }}
                 onOpenOrder={() => setReadSittingKey(sitting.key)}
-                onWorkOrder={(order) => openOrderDetail(order)}
+                onWorkOrder={(order) => {
+                  if (order.status === 'PENDING_ACTIVATION') return openOrderDetail(order)
+                  const next = actionForStatus(order.status)?.nextStatus
+                  if (next && next !== 'COMPLETED' && !busyRef.current) {
+                    // Do not unmount the card the moment its action changes its status.
+                    if (statusFilter !== 'all') setTransitionedSittings(prev => prev.includes(sitting.key) ? prev : [...prev, sitting.key])
+                    void updateStatus(order, next)
+                  }
+                }}
+                orderActionBusy={Boolean(busy)}
                 canWorkOrder={(order) => order.status === 'PENDING_ACTIVATION' ? canAcceptHeld :
                   order.status === 'PENDING' ? canPrepare : order.status === 'PREPARING' ? canReady : order.status === 'READY' && canServe}
                 onOpenOrders={openSitting}
@@ -1142,7 +1153,7 @@ export function OrdersView() {
               <OrderCard
                 key={ticket.key}
                 order={ticket.order}
-                kotNumber={ticket.isMultiKot ? ticket.kotNumber : undefined}
+                kotNumber={ticket.kotNumber}
                 itemsOverride={ticket.isMultiKot ? ticket.items : undefined}
                 statusOverride={ticket.isMultiKot ? ticket.status : undefined}
                 totalOverride={ticket.isMultiKot ? ticket.total : undefined}
@@ -2249,9 +2260,12 @@ function sittingTitle(s: Sitting) {
 }
 
 function sittingCounts(s: Sitting) {
-  const shown = s.state === 'Ended' || s.orders.every(o => o.status === 'CANCELLED') ? s.orders : s.orders.filter(o => o.status !== 'CANCELLED')
-  return { orders: shown.length, items: s.state === 'Ended' || s.orders.every(o => o.status === 'CANCELLED')
-    ? shown.reduce((n, o) => n + o.items.reduce((q, i) => q + i.quantity, 0), 0) : s.qtyCount }
+  const history = s.state === 'Ended' || s.orders.every(o => o.status === 'CANCELLED')
+  const shown = history ? s.orders : s.orders.filter(o => !['CANCELLED', 'REJECTED'].includes(o.status))
+  return {
+    orders: shown.length,
+    items: shown.reduce((n, o) => n + o.items.reduce((q, i) => q + (history || i.status !== 'CANCELLED' ? i.quantity : 0), 0), 0),
+  }
 }
 
 function acceptsSessionOrders(s: Sitting) {
@@ -2292,6 +2306,7 @@ function SittingCard({
   onOpenOrders,
   onOpenOrder,
   onWorkOrder,
+  orderActionBusy,
   canWorkOrder,
   onCompletePay,
   onBill,
@@ -2322,6 +2337,7 @@ function SittingCard({
   onOpenOrders: (sitting: Sitting) => void
   onOpenOrder: (order: Order) => void
   onWorkOrder: (order: Order) => void
+  orderActionBusy: boolean
   canWorkOrder: (order: Order) => boolean
   onCompletePay: (sitting: Sitting) => void
   onBill: (sitting: Sitting, variant: 'bill' | 'receipt') => void
@@ -2520,6 +2536,7 @@ function SittingCard({
             onToggle={() => setExpansion(toggleOrderExpansion(currentExpansion, order.id))}
             onOpen={canRead ? () => onOpenOrder(order) : undefined}
             onWork={(active || onlyPendingActivation) && !sitting.paidOff && canWorkOrder(order) ? () => onWorkOrder(order) : undefined}
+            workBusy={orderActionBusy}
           />
         ))}
       </div>
@@ -2675,6 +2692,7 @@ function OrderRow({
   onToggle,
   onOpen,
   onWork,
+  workBusy,
 }: {
   order: Order
   currencySymbol: string
@@ -2685,6 +2703,7 @@ function OrderRow({
   onToggle: () => void
   onOpen?: () => void
   onWork?: () => void
+  workBusy: boolean
 }) {
   const t = useT()
   const id = useId()
@@ -2838,17 +2857,17 @@ function OrderRow({
                             <p className={cn('font-bold text-xs sm:text-[13.5px] text-foreground leading-tight', (item.status === 'CANCELLED' || order.status === 'CANCELLED') && 'line-through opacity-65')}>
                               {item.name}
                             </p>
-                            {(item.portion || item.notes || (item.kotNumber && item.kotNumber > 1)) && (
+                            {(item.portion || item.notes || item.kotNumber) ? (
                               <p className="mt-0.5 text-[11px] leading-tight text-muted-foreground">
                                 {[
+                                  item.kotNumber ? `KOT ${item.kotNumber}` : null,
                                   item.portion,
-                                  item.kotNumber && item.kotNumber > 1 ? `KOT ${item.kotNumber}` : null,
                                   item.notes,
                                 ]
                                   .filter(Boolean)
-                                  .join(' • ')}
+                                  .join(' · ')}
                               </p>
-                            )}
+                            ) : null}
                           </div>
                           <span className="font-semibold tabular-nums text-muted-foreground text-xs sm:text-[13px]">
                             ×{item.quantity}
@@ -2893,7 +2912,7 @@ function OrderRow({
               </p>
             )}
             {(onOpen || onWork) && <div className="flex items-center justify-end gap-1 border-t border-border/50">
-              {onWork && <Button type="button" variant="outline" size="sm" onClick={onWork}>{order.status === 'PENDING_ACTIVATION' ? 'Review order' : t(actionForStatus(order.status)?.label ?? 'orders.title')}</Button>}
+              {onWork && <Button type="button" variant="outline" size="sm" disabled={workBusy} onClick={onWork}>{order.status === 'PENDING_ACTIVATION' ? 'Review order' : t(actionForStatus(order.status)?.label ?? 'orders.title')}</Button>}
               {onOpen && <button
                 type="button"
                 onClick={onOpen}
