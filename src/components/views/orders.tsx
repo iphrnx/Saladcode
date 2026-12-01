@@ -680,6 +680,9 @@ export function OrdersView() {
   const cancelSitting = sessionFor(cancelSittingKey)
   const refundSitting = sessionFor(refundSittingKey)
   const addSitting = sessionFor(addItemsSittingKey)
+  const targetFor = (s: Sitting) => sessionOrderTarget(s, s.checkId ? checks[s.checkId] : undefined,
+    s.sessionId ? tableSessions[s.sessionId]?.tableId : undefined)
+  const addTarget = addSitting && targetFor(addSitting)
   const issuedFor = (s: Sitting) => !s.sharedBill && s.checkId ? issuedBills[s.checkId] : undefined
   const openIssuedDoc = (s: Sitting, variant: 'bill' | 'receipt' | 'refund') => {
     if (!canReadOrders || !issuedFor(s)) return
@@ -1096,7 +1099,6 @@ export function OrdersView() {
                 key={sitting.key}
                 sitting={sitting}
                 currencySymbol={cs}
-                check={sitting.checkId ? checks[sitting.checkId] : undefined}
                 eligibility={paymentEligibility(sitting)}
                 checkAllServed={checkAllowsSettlement(sitting)}
                 dishImages={dishImages}
@@ -1107,13 +1109,13 @@ export function OrdersView() {
                 issued={canReadOrders ? issuedFor(sitting) : undefined}
                 canRead={canReadOrders}
                 canAddItems={canCreateSessionOrder}
+                addTarget={targetFor(sitting)}
                 canCancel={canCancelSittingOrder}
                 canRefund={canRefund && canReadOrders}
                 paymentBusy={Boolean(busy || payOrder || paySitting || cancellingId || refundSittingKey)}
                 onAddItems={() => {
-                  const order = sitting.orders.find(o => o.checkId === sitting.checkId && ['PENDING', 'PREPARING', 'READY', 'SERVED'].includes(o.status))
-                  if (!order) return
-                  setAddItemsSittingKey(sitting.key); setAddItemsOrder(order)
+                  if (!canCreateSessionOrder || !targetFor(sitting)) return
+                  setAddItemsSittingKey(sitting.key); setAddItemsOrder(sitting.latest)
                 }}
                 onView={() => setReadSittingKey(sitting.key)}
                 onCancel={() => setCancelSittingKey(sitting.key)}
@@ -1548,17 +1550,18 @@ export function OrdersView() {
           setIssuedBills(prev => prev[id] ? { ...prev, [id]: mergeIssuedCheck(prev[id], { ...prev[id], refund }) } : prev)
         }} />}
       <AddItemsModal
-        open={Boolean(addItemsOrder) && (addItemsSittingKey ? Boolean(canCreateSessionOrder && addSitting && acceptsSessionOrders(addSitting, addSitting.checkId ? checks[addSitting.checkId] : undefined)) : !isEndedOrder(addItemsOrder?.id))}
+        open={Boolean(addItemsOrder) && (addItemsSittingKey ? Boolean(canCreateSessionOrder && addTarget) : !isEndedOrder(addItemsOrder?.id))}
         onOpenChange={(open) => { if (!open) { setAddItemsOrder(null); setAddItemsSittingKey(null) } }}
         order={addItemsOrder}
-        session={addSitting?.sessionId ? { id: addSitting.sessionId, title: sittingTitle(addSitting), context: addSitting.area ?? undefined } : undefined}
+        session={addTarget && addSitting ? { ...addTarget, title: sittingTitle(addSitting), context: addSitting.area ?? undefined } : undefined}
+        actorId={data?.currentStaff?.id ?? data?.currentUser?.id}
         currencySymbol={cs}
         menuItems={data?.menuItems ?? []}
         categories={data?.categories ?? []}
         tenantId={tenant.id}
         onSuccess={(updatedOrder) => {
-          addOrUpdateOrder(updatedOrder, false, { force: true })
-          void refresh()
+          addOrUpdateOrder(updatedOrder)
+          syncOrders()
         }}
       />
 
@@ -2226,12 +2229,15 @@ function sittingCounts(s: Sitting) {
   }
 }
 
-function acceptsSessionOrders(s: Sitting, check?: CheckSummary) {
-  return Boolean(s.sessionStatus === 'ACTIVE' && s.sessionId && s.checkId && !s.sharedBill && !s.paidOff &&
-    check && ['OPEN', 'UNSETTLED'].includes(check.status) && !check.invoiceNumber &&
-    (check.sessionId === undefined || check.sessionId === s.sessionId) &&
-    s.orders.some(o => o.checkId === s.checkId && (s.orderType !== 'DINE_IN' || o.tableId === s.tableId) &&
-      ['PENDING', 'PREPARING', 'READY', 'SERVED'].includes(o.status)))
+function sessionOrderTarget(s: Sitting, check: CheckSummary | undefined, sessionTableId?: string | null) {
+  if (s.sessionStatus !== 'ACTIVE' || !s.sessionId || !s.checkId || s.sharedBill || s.paidOff ||
+    !check || !['OPEN', 'UNSETTLED'].includes(check.status) || check.invoiceNumber || !check.orderCount ||
+    (check.sessionId !== undefined && check.sessionId !== s.sessionId)) return null
+  // Historical orders need not carry a table ID. The active session owns the
+  // table and check, so the same target drives the menu and the actual write.
+  if (s.orderType === 'DINE_IN' && !sessionTableId) return null
+  if (!['DINE_IN', 'TAKEAWAY', 'DELIVERY'].includes(s.orderType)) return null
+  return { id: s.sessionId, tableId: s.orderType === 'DINE_IN' ? sessionTableId : undefined, checkId: s.checkId, orderType: s.orderType }
 }
 
 function cancellableSessionOrders(s: Sitting) {
@@ -2246,7 +2252,6 @@ function independentEnded(s: Sitting) {
 
 function SittingCard({
   sitting,
-  check,
   eligibility,
   checkAllServed,
   currencySymbol,
@@ -2258,6 +2263,7 @@ function SittingCard({
   issued,
   canRead,
   canAddItems,
+  addTarget,
   canCancel,
   canRefund,
   paymentBusy,
@@ -2276,7 +2282,6 @@ function SittingCard({
   retryingSettlement,
 }: {
   sitting: Sitting
-  check?: CheckSummary
   eligibility: ReturnType<typeof getSittingPaymentEligibility>
   checkAllServed: boolean
   currencySymbol: string
@@ -2288,6 +2293,7 @@ function SittingCard({
   issued?: IssuedCheck
   canRead: boolean
   canAddItems: boolean
+  addTarget: ReturnType<typeof sessionOrderTarget>
   canCancel: boolean
   canRefund: boolean
   paymentBusy: boolean
@@ -2435,7 +2441,7 @@ function SittingCard({
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end" className="w-52">
               {canRead && <DropdownMenuItem onSelect={onView}><Eye /> View Order Details</DropdownMenuItem>}
-              {canAddItems && <DropdownMenuItem disabled={!acceptsSessionOrders(sitting, check) || paymentBusy} onSelect={onAddItems}><PlusCircle /> Add Items</DropdownMenuItem>}
+              {canAddItems && <DropdownMenuItem disabled={!addTarget || paymentBusy} onSelect={onAddItems} className={addTarget && !paymentBusy ? 'font-semibold text-primary focus:text-primary' : undefined}><PlusCircle /> Add Items</DropdownMenuItem>}
               {canRead && <DropdownMenuItem disabled={!issued} onSelect={() => onBill(sitting, 'bill')}><FileText /> View Bill</DropdownMenuItem>}
               {canRead && <DropdownMenuItem disabled={!issued} onSelect={() => onBill(sitting, 'receipt')}><Printer /> Print Receipt</DropdownMenuItem>}
               {(canCancel || canRefund) && (canRead || canAddItems) && <DropdownMenuSeparator />}

@@ -802,12 +802,18 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
 
     let bc: BroadcastChannel | null = null
     let realtimeDebounce: NodeJS.Timeout | null = null
+    let floorRefreshPending = false
     let isCancelled = false
     const requestSync = () => {
-      if (isCancelled) return
-      if (realtimeDebounce) clearTimeout(realtimeDebounce)
-      realtimeDebounce = setTimeout(runDeltaSync, 150)
+      if (isCancelled || realtimeDebounce) return
+      realtimeDebounce = setTimeout(() => {
+        realtimeDebounce = null
+        if (floorRefreshPending && canReadTables) setSessionRevision(n => n + 1)
+        floorRefreshPending = false
+        void runDeltaSync()
+      }, 150)
     }
+    const onOrderSignal = () => { floorRefreshPending = true; requestSync() }
 
     // 1. Cross-Tab Broadcast Channel (instantaneous local sync)
     try {
@@ -817,7 +823,7 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
           if (!event.data || isCancelled) return
           if (event.data.tenantId && event.data.tenantId !== activeTenantId) return
           if (event.data.type === 'ORDER_CREATED' || event.data.type === 'ORDER_UPDATED') {
-            requestSync()
+            onOrderSignal()
           } else if (event.data.type === 'ORDER_DELETED' && event.data.order?.id) {
             removeOrder(event.data.order.id)
           } else if (event.data.type === 'CHECK_UPDATED' || event.data.type === 'SESSION_ENDED' || event.data.type === 'SESSION_UPDATED' || event.data.type === 'CHECK_SETTLED') {
@@ -856,7 +862,7 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
     let isRealtimeHealthy = false
     let syncTimer: NodeJS.Timeout | null = null
     let syncQueued = false
-    syncOrdersRef.current = requestSync
+    syncOrdersRef.current = onOrderSignal
 
     const runDeltaSync = async () => {
       if (isCancelled || !canReadOrders) return
@@ -989,12 +995,12 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
             removeOrder(payload.old.id)
             return
           }
-          requestSync()
+          onOrderSignal()
         }
       )
       // Broadcasts are signals, not complete rows (e.g. no KOT metadata).
-      .on('broadcast', { event: 'ORDER_UPDATED' }, requestSync)
-      .on('broadcast', { event: 'ORDER_CREATED' }, requestSync)
+      .on('broadcast', { event: 'ORDER_UPDATED' }, onOrderSignal)
+      .on('broadcast', { event: 'ORDER_CREATED' }, onOrderSignal)
       .on('broadcast', { event: 'ORDER_DELETED' }, (msg: any) => {
         if (isCancelled) return
         const ordId = msg?.payload?.order?.id
@@ -1086,7 +1092,7 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
         window.removeEventListener('online', onVisibilityOrOnline)
       }
     }
-  }, [tenantId, data?.tenant?.id, data?.realtimeTopic, canUseRealtime, canReadOrders, addOrUpdateOrder, removeOrder])
+  }, [tenantId, data?.tenant?.id, data?.realtimeTopic, canUseRealtime, canReadOrders, canReadTables, addOrUpdateOrder, removeOrder])
 
   const setTenantId = useCallback((id: string) => {
     setTenantIdState(id)

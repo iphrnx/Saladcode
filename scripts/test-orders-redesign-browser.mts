@@ -16,6 +16,7 @@ const cases = ['active','paid','cancelled','refunded'];
 const responsive = location.search.includes('responsive');
 const inline = location.search.includes('inline');
 const checkout = location.search.includes('checkout');
+const addTest = location.search.includes('add-items');
 const orders = cases.map((key, index) => ({ id:key, orderNumber:746+index, orderType:'DINE_IN', tableSessionId:key+'-session', checkId:key+'-check', tableId:'table', table:{ name:'Table 4', area:'Main Hall', seats:4 }, itemsTotal:1050, discount:0, tax:52.5, serviceCharge:21, total:1123.5, paymentMethod:'CASH', paymentStatus:index===1 || index===3 ? 'PAID' : 'UNPAID', status:['READY','COMPLETED','CANCELLED','COMPLETED'][index], createdAt:'2026-11-29T06:25:00Z', items:['Half','Full','Quarter'].map((portion, i) => ({id:key+i,name:'Matar Paneer',price:350,quantity:1,portion,status:index===2?'CANCELLED':'SERVED'})) }));
 if (responsive) {
   orders[0].status = 'SERVED';
@@ -33,6 +34,13 @@ export const tableSessions = Object.fromEntries(cases.map((id,i) => [id+'-sessio
 export const checks = Object.fromEntries(orders.map((o,i) => [o.checkId,{ status:i===1||i===3?'PAID':'OPEN', invoiceNumber:i===1||i===3?'INV-'+o.orderNumber:null, total:i===2?0:o.total, paid:i===1||i===3?o.total:0, outstanding:i===0?o.total:0, subtotal:i===2?0:1050, tax:i===2?0:52.5, serviceCharge:i===2?0:21, orderCount:i===2?0:1, orderSessionIds:i===2?[]:[o.tableSessionId] }]));
 if (responsive) Object.assign(checks['active-check'],{sessionId:'active-session',anchorSessionId:'active-session',allServed:true,unservedOrders:[]});
 const permissions=['orders.view','orders.create','orders.cancel','payments.refund','orders.complete','payments.collect'];
+if (addTest) {
+  Object.assign(orders[0],{tableId:null,status:'SERVED'});
+  Object.assign(checks['active-check'],{sessionId:'active-session',anchorSessionId:'active-session',allServed:true,unservedOrders:[]});
+  Object.assign(tableSessions['paid-session'],{status:'ACTIVE',endedAt:null});
+  Object.assign(orders[1],{status:'SERVED',paymentStatus:'UNPAID'});
+  Object.assign(checks['paid-check'],{sessionId:'paid-session',anchorSessionId:'paid-session',status:'OPEN',invoiceNumber:null,paid:0,outstanding:1123.5,allServed:true});
+}
 const refresh=async()=>{};
 const menuItems=[{id:'ice',name:'Ice Cream',available:true,price:100,rating:0,reviewCount:0}];
 let rows=orders;
@@ -75,13 +83,21 @@ if(checkout) {
   syncCheckout(JSON.parse(sessionStorage.getItem('checkout-state')||'{}'));
 }
 const addOrUpdateOrder=(row,_notify,opts)=>{
+  if(addTest) {
+    const c=checks[row.checkId];
+    if (!rows.some(o=>o.id===row.id)) {
+      Object.assign(c,{orderCount:c.orderCount+1,total:c.total+row.total,outstanding:c.outstanding+row.total,allServed:false});
+      rows=[...rows,row];listeners.forEach(listener=>listener());
+    }
+    return;
+  }
   if(!inline)return;
   rows=rows.map(o=>o.id===row.id&&(opts?.force||!o.updatedAt||row.updatedAt>o.updatedAt)?row:o);
   listeners.forEach(listener=>listener());
 };
 export const useApp=()=>{
   const current=useSyncExternalStore(subscribe,getRows);
-  return { data:{ orders:current, menuItems, tenant:{ id:'fixture',name:'Fixture Cafe',currencySymbol:'₹' }, tables:[], settings:{timezone:'Asia/Kolkata'}, permissions:inline?(location.search.includes('restricted')?permissions:[...permissions,'orders.prepare','orders.ready','orders.serve']):location.search.includes('restricted')?['orders.view']:permissions }, tableSessions:{...tableSessions}, checks:{...checks}, refresh, syncOrders:()=>{}, addOrUpdateOrder, updateCheck };
+  return { data:{ orders:current, menuItems, tenant:{ id:'fixture',name:'Fixture Cafe',currencySymbol:'₹' }, currentStaff:addTest?{id:'fixture-cashier',role:'Cashier'}:null, tables:[], settings:{timezone:'Asia/Kolkata'}, permissions:inline?(location.search.includes('restricted')?permissions:[...permissions,'orders.prepare','orders.ready','orders.serve']):location.search.includes('restricted')?['orders.view']:permissions }, tableSessions:{...tableSessions}, checks:{...checks}, refresh, syncOrders:()=>{}, addOrUpdateOrder, updateCheck };
 };
 export const edgeUrl = path => new URL(path,location.href).href;
 export const useSearchParams = () => new URLSearchParams(location.search);
@@ -109,7 +125,15 @@ export const edgeFetch = async (path, options) => {
       window.checkoutSync({closed:true});
       return Response.json({ok:true,checkId:'active-check',invoiceNumber:'INV-TEST',closedAt:'2026-11-29T06:45:00Z',subtotal:1200,discount:0,tax:75,cgst:37.5,sgst:37.5,serviceCharge:25,roundOff:0,total:1300,paid:1300,orderCount:3,paymentMethod:'CASH'});
     }
-    if (url.pathname === '/api/orders') return Response.json({...orders[0],id:'new-order',orderNumber:820,status:'PENDING'});
+    if (url.pathname === '/api/orders') {
+      if (addTest) {
+        const committed=sessionStorage.getItem('committed-attempt');
+        if (!committed) { sessionStorage.setItem('committed-attempt',JSON.stringify(body)); throw new TypeError('Fixture lost response'); }
+        if (JSON.stringify(body)!==committed) return Response.json({error:'The retry changed'}, {status:409});
+        return Response.json({...orders[0],id:'separate-kot',orderNumber:820,status:'PENDING',tableId:body.tableId,total:100,items:[{...body.items[0],id:'new-line',kotNumber:2,name:'Ice Cream',status:'PENDING',price:100}]});
+      }
+      return Response.json({...orders[0],id:'new-order',orderNumber:820,status:'PENDING'});
+    }
     if (url.pathname === '/api/orders/active/cancel') return Response.json({order:{...orders[0],status:'CANCELLED'}});
     if (url.pathname === '/api/bill/refund') {
       const response=await fetch('/fixture-refund', {method:'POST',body:JSON.stringify(body)});
@@ -398,6 +422,36 @@ try {
     assert.equal(await text('qr','h3'), 'Table 42 · Diner 2')
     assert.equal(await text('pos','h3'), 'Table 42 · Diner 1')
     console.log('PASS workspace provider: QR metadata on initial delta, reconnect/repeat order, failed cursor retry, stale bootstrap/delta in both directions and independent POS diner')
+  } else if (process.env.TEST_ADD_ITEMS === '1') {
+    await cdp('Page.navigate', {url:`http://127.0.0.1:${addr.port}/?add-items`})
+    const add = textTarget('[role=menuitem]', 'Add Items')
+    const confirm = textTarget('[role=dialog] button', 'Confirm & Add Items')
+    await openMenu()
+    assert.equal(await js(`${add}.hasAttribute('data-disabled')`), false)
+    await click(add)
+    await inDialog('Adding items to this active session as a new order.')
+    await js(`document.querySelector('[role=dialog] button[aria-label="Add Ice Cream to cart"]').click()`)
+    await click(confirm)
+    await inDialog('The addition isn’t confirmed.')
+    const original = await js(`JSON.parse(sessionStorage.getItem('committed-attempt'))`)
+    assert.equal(original.tableId, 'table')
+    assert.equal(original.tableSessionId, 'active-session')
+    await cdp('Page.reload')
+    await openMenu('paid')
+    await click(add)
+    await inDialog('No items selected yet')
+    await closeDialog()
+    await openMenu()
+    await click(add)
+    await inDialog('The addition isn’t confirmed.')
+    await click(confirm)
+    await wait(() => js(`Boolean(document.querySelector('[data-order-row="separate-kot"]'))`))
+    assert.deepEqual(await js(`window.fixtureRequests.find(r=>r.path==='/api/orders').body`), original)
+    assert.ok(await js(`document.querySelector('[data-order-row="active"]') && document.querySelector('[data-session-card="active-session"] dl').innerText.includes('1,223.50')`))
+    assert.ok(await js(`${textTarget('[data-session-card="active-session"] button', 'Complete & Pay')}.disabled`))
+    await openMenu('cancelled')
+    assert.equal(await js(`${add}.hasAttribute('data-disabled')`), true)
+    console.log('PASS Cashier Add Items uses the active table, retries exact payload across reload, isolates carts and closes checkout for the new KOT')
   } else if (process.env.TEST_ORDERS_CHECKOUT === '1') {
     const url = `http://127.0.0.1:${addr.port}/?checkout`
     const card = '[data-session-card="active-session"]'
