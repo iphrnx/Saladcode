@@ -58,9 +58,10 @@ function Ticket({ order, info, showSubtotal = true }: { order: Order; info: Sess
   </section>
 }
 
-export function SessionDetailsDialog({ info, financial, amounts, close, refundReceipt }: {
+export function SessionDetailsDialog({ info, financial, amounts, close, refundReceipt, goToPayment }: {
   info: SessionInfo; financial: { badge: string; label: string; amount: number | null; total: number };
   amounts: { subtotal: number; discount: number; tax: number; service: number }; close: () => void; refundReceipt?: () => void
+  goToPayment?: () => void
 }) {
   return <SessionDialog title="Order Details" caption={info.title} icon={ClipboardList} close={close}>
     <section className="rounded-xl border text-sm">
@@ -77,6 +78,7 @@ export function SessionDetailsDialog({ info, financial, amounts, close, refundRe
       </dl>
     </section>
     {refundReceipt && <Button type="button" variant="outline" className="w-full" onClick={refundReceipt}><ReceiptText /> Refund Receipt</Button>}
+    {goToPayment && <Button type="button" className="w-full" onClick={goToPayment}>Go to Payment</Button>}
     <Button type="button" className="w-full" onClick={close}>Close</Button>
   </SessionDialog>
 }

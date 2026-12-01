@@ -1,5 +1,7 @@
 type BillOrder = { total: number; paymentStatus?: string | null }
 type BillCheck = {
+  sessionId?: string | null
+  anchorSessionId?: string | null
   orderCount: number
   orderSessionIds?: ReadonlyArray<string | null>
   status: string
@@ -39,10 +41,14 @@ export function sittingBillAmounts(
   onTheBill: readonly BillOrder[],
 ) {
   const isSettledCheck = check?.status === 'PAID' || Boolean(check?.invoiceNumber)
-  const sharedBill = Boolean(check && (
-    check.orderCount !== onTheBill.length || !sessionId ||
-    check.orderSessionIds?.length !== 1 || check.orderSessionIds[0] !== sessionId
+  const belongsToSession = Boolean(sessionId && check?.orderSessionIds && (
+    check.sessionId === undefined && check.anchorSessionId === undefined
+      ? check.orderCount === onTheBill.length && check.orderSessionIds.length === 1 && check.orderSessionIds[0] === sessionId
+      : (check.sessionId ?? check.anchorSessionId) === sessionId &&
+        (!check.anchorSessionId || check.anchorSessionId === sessionId) &&
+        check.orderSessionIds.every(id => id === sessionId)
   ))
+  const sharedBill = Boolean(check && !belongsToSession)
   const localTotal = +onTheBill.reduce((n, o) => n + o.total, 0).toFixed(2)
   if (check && !sharedBill) {
     return { sharedBill, isSettledCheck, total: check.total, paid: check.paid, due: isSettledCheck ? 0 : Math.max(0, check.outstanding) }

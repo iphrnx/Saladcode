@@ -145,8 +145,11 @@ console.log("\n── 6. Frontend UI Session Grouping & Labeling ──");
   );
   check(
     "concurrent diner sessions on the same table receive distinct Diner labels",
-    ordersView.includes("s.orders.find((order) => order.customerName?.trim())") &&
-    ordersView.includes("s.sessionLabel = named ? `Diner: ${named}` : `Diner ${s.sessionId.slice(0, 6).toUpperCase()}`")
+    ordersView.includes("session.status !== 'ACTIVE' || !session.tableId") &&
+    ordersView.includes("byTable.get(session.tableId)") &&
+    ordersView.includes("Date.parse(a.startedAt) - Date.parse(b.startedAt) || a.id.localeCompare(b.id)") &&
+    ordersView.includes("siblings.length === 1 ? 'Diner' : `Diner ${i + 1}`") &&
+    !ordersView.includes("s.sessionId.slice(")
   );
   check(
     "card title includes the table and stable session label",
