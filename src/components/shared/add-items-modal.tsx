@@ -37,7 +37,8 @@ export interface AddItemsModalProps {
   onOpenChange: (open: boolean) => void
   order: Order | null
   /** Orders creates a new ticket in this already active independent sitting. */
-  session?: { id: string; title: string; context?: string }
+  session?: { id: string; tableId?: string | null; checkId: string; orderType: string; title: string; context?: string }
+  actorId?: string
   currencySymbol: string
   menuItems: MenuItem[]
   categories: Category[]
@@ -50,11 +51,12 @@ type PendingAddItems = { cart: CartItem[]; body: string }
 export function AddItemsModal(props: AddItemsModalProps) {
   const [pending, setPending] = useState<Record<string, PendingAddItems>>({})
   if (!props.order) return null
-  const scope = `${props.tenantId}:${props.session ? `session:${props.session.id}` : props.order.id}`
+  const scope = `${props.tenantId}:${props.actorId ?? ''}:${props.session ? `session:${props.session.id}:${props.session.checkId}` : props.order.id}`
   return <AddItemsDialog
     key={scope}
     {...props}
     order={props.order}
+    retryStorageKey={props.session && props.actorId ? `orders:add-items:${scope}` : undefined}
     pendingAttempt={pending[scope]}
     setPendingAttempt={(attempt) => setPending((prev) => {
       const next = { ...prev }
@@ -77,11 +79,24 @@ function AddItemsDialog({
   onSuccess,
   pendingAttempt,
   setPendingAttempt,
+  retryStorageKey,
 }: Omit<AddItemsModalProps, 'order'> & {
   order: Order
   pendingAttempt?: PendingAddItems
   setPendingAttempt: (attempt: PendingAddItems | null) => void
+  retryStorageKey?: string
 }) {
+  const [storedAttempt, setStoredAttempt] = useState<PendingAddItems | undefined>(() => {
+    if (!retryStorageKey) return undefined
+    try {
+      const raw = sessionStorage.getItem(retryStorageKey)
+      if (!raw) return undefined
+      const attempt = JSON.parse(raw) as PendingAddItems
+      const body = JSON.parse(attempt.body)
+      return Array.isArray(attempt.cart) && typeof body.idempotencyKey === 'string' && body.tableSessionId === session?.id ? attempt : undefined
+    } catch { return undefined }
+  })
+  pendingAttempt ??= storedAttempt
   const [search, setSearch] = useState('')
   const [activeCategory, setActiveCategory] = useState<string>('all')
   const [cart, setCart] = useState<CartItem[]>(() => pendingAttempt?.cart ?? [])
@@ -235,10 +250,8 @@ function AddItemsDialog({
       body: JSON.stringify({
         ...(session ? {
           tableSessionId: session.id,
-          tableId: order.orderType === 'DINE_IN' ? order.tableId : undefined,
-          orderType: order.orderType,
-          customerName: order.customerName,
-          customerPhone: order.customerPhone,
+          tableId: session.tableId,
+          orderType: session.orderType,
         } : {}),
         items: cart.map((c) => ({
           menuItemId: c.menuItemId,
@@ -250,6 +263,17 @@ function AddItemsDialog({
         idempotencyKey: crypto.randomUUID(),
       }),
     }
+
+    // Persist before sending so a lost response or a reload can replay the
+    // same request. Never attach a recovered cart to another actor or visit.
+    const persist = (value: PendingAddItems | null) => {
+      if (!retryStorageKey) return
+      try {
+        if (value) sessionStorage.setItem(retryStorageKey, JSON.stringify(value))
+        else sessionStorage.removeItem(retryStorageKey)
+      } catch { /* in-memory retry still works when storage is unavailable */ }
+    }
+    persist(attempt)
 
     let uncertain = true
     let updatedOrder: Order
@@ -279,6 +303,7 @@ function AddItemsDialog({
       if (session ? (!updatedOrder?.id || updatedOrder.tableSessionId !== session.id) : updatedOrder?.id !== order.id) throw new Error('Unexpected order response')
     } catch (err) {
       if (uncertain) setPendingAttempt(attempt)
+      else persist(null)
       const msg = err instanceof Error ? err.message : 'Failed to add items'
       setErrorMsg(msg)
       toast.error(msg)
@@ -288,6 +313,8 @@ function AddItemsDialog({
       setSubmitting(false)
     }
     setPendingAttempt(null)
+    setStoredAttempt(undefined)
+    persist(null)
     setCart([])
     toast.success(session ? `Order #${updatedOrder.orderNumber} added to session` : `Items added to Order #${order.orderNumber}`)
     onSuccess(updatedOrder)
@@ -312,7 +339,7 @@ function AddItemsDialog({
             <DialogDescription className="mt-0.5 text-xs text-muted-foreground sm:text-sm">
               <span className="font-semibold text-foreground/80">{session?.title ?? orderTypeLabel}</span>
               {' · '}
-              <span>{session ? [session.context, `Order #${order.orderNumber}`].filter(Boolean).join(' · ') : `Customer: ${customerInfo}`}</span>
+              <span>{session ? [session.context, 'New order'].filter(Boolean).join(' · ') : `Customer: ${customerInfo}`}</span>
             </DialogDescription>
           </div>
           <button
