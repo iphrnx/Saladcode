@@ -4,7 +4,7 @@ import { guard } from "../_shared/auth.ts";
 import { admin } from "../_shared/db.ts";
 import { evaluatePromo, normalizePromoCode, normalizePromoType } from "../_shared/promo.ts";
 import { hasEffectivePermission, ORDER_STATUS_KEYS } from "../_shared/permissions.ts";
-import { workspaceOrderReadScope } from "../_shared/order-read-scope.ts";
+import { ORDERS_SYNC_REPLAY_MS, workspaceOrderReadScope } from "../_shared/order-read-scope.ts";
 import { readWorkspaceChecks } from "../_shared/workspace-checks.ts";
 import { readWorkspaceDinerNumbers } from "../_shared/workspace-diner-numbers.ts";
 import { body, json, preflight, subPath } from "../_shared/http.ts";
@@ -943,7 +943,8 @@ async function create(req: Request): Promise<Response> {
         tableId: session.tableId,
         tableSessionId: session.sessionId,
         items,
-        orderType,
+        // A validated QR table session is dine-in regardless of client input.
+        orderType: "DINE_IN",
         customerName,
         customerPhone,
         notes,
@@ -2377,23 +2378,35 @@ async function sync(req: Request): Promise<Response> {
 
   const url = new URL(req.url);
   const since = url.searchParams.get("since");
-  const serverTime = new Date().toISOString();
+  const upperTime = new Date();
   const db = admin();
 
-  // Incremental poll: orders changed after `since`.
-  let changedQuery = db
-    .from("orders")
-    .select(orderScope.select)
-    .eq("tenant_id", tenantId)
-    .order("created_at", { ascending: false })
-    .limit(100);
+  const requestedStart = since ? Date.parse(since) : NaN;
+  // Leave a short replay window for overlapping transactions and edge clocks.
+  // The client merges by row version, so replaying these rows is harmless.
+  const replayStart = upperTime.getTime() - ORDERS_SYNC_REPLAY_MS;
+  const lowerTime = new Date(Number.isFinite(requestedStart) && requestedStart <= upperTime.getTime() ? requestedStart : replayStart);
+  const serverTime = new Date(Math.max(lowerTime.getTime(), replayStart)).toISOString();
 
-  if (since) {
-    const sinceDate = new Date(since);
-    if (!isNaN(sinceDate.getTime())) {
-      changedQuery = changedQuery.gte("updated_at", sinceDate.toISOString());
+  const readChangedOrders = async () => {
+    const rows: any[] = [];
+    let after: { updated_at: string; id: string } | undefined;
+    const pageSize = 100;
+    for (;;) {
+      let query = db.from("orders").select(orderScope.select).eq("tenant_id", tenantId)
+        .gte("updated_at", lowerTime.toISOString()).lte("updated_at", upperTime.toISOString())
+        .order("updated_at", { ascending: true }).order("id", { ascending: true }).limit(pageSize);
+      // Use the DB value verbatim: Date would truncate fractional seconds
+      // and could replay or skip a page boundary with tied timestamps.
+      if (after) query = query.or(`updated_at.gt.${after.updated_at},and(updated_at.eq.${after.updated_at},id.gt.${after.id})`);
+      const page = await query;
+      if (page.error) return { data: null, error: page.error };
+      const pageRows = (page.data ?? []) as any[];
+      rows.push(...pageRows);
+      if (pageRows.length < pageSize) return { data: rows, error: null };
+      after = pageRows[pageRows.length - 1];
     }
-  }
+  };
 
   const openCheckSince = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
   const recentSittings = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
@@ -2409,7 +2422,7 @@ async function sync(req: Request): Promise<Response> {
     { data: openChecks, error: checksError },
     { data: sittingRows, error: sittingsError },
   ] = await Promise.all([
-    changedQuery,
+    readChangedOrders(),
     orderScope.canReadSummary ? db.rpc("tenant_order_summary", { p_tenant: tenantId }) : { data: null, error: null },
     db
       .from("table_checks")
@@ -2459,10 +2472,13 @@ async function sync(req: Request): Promise<Response> {
     (changedOrders ?? []).map((o: any) => o.table_session_id).filter((id: string | null) => Boolean(id) && !tableSessions[id!])
   )] as string[];
 
-  const activeTableIds = [...new Set(Object.values(tableSessions).filter(s => s.status === 'ACTIVE' && s.tableId).map(s => s.tableId))];
+  const tableIds = [...new Set([
+    ...Object.values(tableSessions).map(s => s.tableId),
+    ...(changedOrders ?? []).map(o => o.table_id),
+  ].filter(Boolean))] as string[];
   const [checks, dinerNumbers, missingSessionsResult] = await Promise.all([
     readWorkspaceChecks(db, tenantId, checkIds),
-    readWorkspaceDinerNumbers(db, tenantId, activeTableIds),
+    readWorkspaceDinerNumbers(db, tenantId, tableIds),
     missingSessionIds.length
       ? db.from("table_sessions").select("id, table_id, status, created_at, ended_at").eq("tenant_id", tenantId).in("id", missingSessionIds)
       : Promise.resolve({ data: [], error: null }),

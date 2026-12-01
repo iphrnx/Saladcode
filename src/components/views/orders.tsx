@@ -2392,7 +2392,7 @@ function SittingCard({
             </h3>
             <p className="mt-1 text-[11px] font-medium leading-snug text-muted-foreground [overflow-wrap:anywhere]">
               {sitting.orderType === 'DINE_IN' && sitting.tableName
-                ? [sitting.area, sitting.seats ? `${sitting.seats} Seats` : null].filter(Boolean).join(' • ')
+                ? [sitting.area, sitting.seats ? `${sitting.seats} Seats` : null, ORDER_TYPE_LABEL.DINE_IN].filter(Boolean).join(' • ')
                 : ORDER_TYPE_LABEL[sitting.orderType] ?? sitting.orderType}
             </p>
           </div>

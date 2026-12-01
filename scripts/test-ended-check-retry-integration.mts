@@ -10,6 +10,7 @@ import { createClient } from '@supabase/supabase-js'
 import { createEndedCheckAttempt, sendEndedCheckPayment } from '../src/lib/ended-check-payment'
 import { readWorkspaceChecks } from '../supabase/functions/_shared/workspace-checks'
 import { readWorkspaceDinerNumbers } from '../supabase/functions/_shared/workspace-diner-numbers'
+import { orderEvent } from '../supabase/functions/_shared/realtime-payload'
 import { sittingBillAmounts } from '../src/lib/sitting-bill'
 
 const container = process.argv[2]
@@ -22,12 +23,22 @@ const claims = `${encode({ alg: 'HS256' })}.${encode({ role: 'service_role' })}`
 const token = `${claims}.${createHmac('sha256', 'ended-check-test-local-only-not-a-production-secret').update(claims).digest('base64url')}`
 const run = promisify(execFile)
 let failBillRead: string | undefined
+let failOrderContinuation = false
+let beforeOrderContinuation: (() => void) | undefined
 const db = createClient(rest, token, { auth: { persistSession: false, autoRefreshToken: false }, global: { fetch: async (input, init) => {
   const url = new URL(String(input))
   assert.equal(url.origin, rest)
   assert.ok(url.pathname.startsWith('/rest/v1/'))
   url.pathname = url.pathname.slice('/rest/v1'.length)
   if (url.pathname === `/${failBillRead}`) return Response.json({ message: 'isolated query failure' }, { status: 503 })
+  if (failOrderContinuation && url.pathname === '/orders' && url.searchParams.get('or')?.includes('updated_at.gt.')) {
+    return Response.json({ message: 'isolated order continuation failure' }, { status: 503 })
+  }
+  if (beforeOrderContinuation && url.pathname === '/orders' && url.searchParams.get('or')?.includes('updated_at.gt.')) {
+    const write = beforeOrderContinuation
+    beforeOrderContinuation = undefined
+    write()
+  }
   const args = ['exec', container, 'curl', '-sS', '--max-time', '10', '-w', '\n%{http_code}', '-X', init?.method ?? 'GET']
   new Headers(init?.headers).forEach((value, name) => args.push('-H', `${name}: ${value}`))
   if (init?.body != null) args.push('--data-binary', String(init.body))
@@ -45,7 +56,7 @@ const stubs: Record<string, string> = {
   runtime: '',
   'db.ts': 'export const admin = () => fixture.db',
   'auth.ts': 'export const guard = (_req, opts) => fixture.guard(opts); export const tableSession = () => null;',
-  'realtime.ts': 'export const publishToStaff = () => {}; export const publishToDiner = () => {}; export const orderEvent = order => order;',
+  'realtime.ts': 'export const publishToStaff = (tenant, event, payload) => fixture.publish?.(tenant, event, payload); export const publishToDiner = () => {}; export const orderEvent = order => fixture.orderEvent?.(order); export const staffTopic = () => "fixture-staff-topic"; export const securityTopic = () => null;',
 }
 const fixturePlugin = { name: 'edge-test-transport', setup(b: import('esbuild').PluginBuild) {
   b.onResolve({ filter: /^jsr:/ }, () => ({ path: 'runtime', namespace: 'fixture' }))
@@ -98,12 +109,111 @@ assert.deepEqual(await readWorkspaceDinerNumbers(db, tenant, [table]), { [siblin
 assert.deepEqual(await readWorkspaceDinerNumbers(db, otherTenant, [table]), {})
 let ordersRoute!: typeof route
 const orderBundle = await build({ entryPoints: ['supabase/functions/orders/index.ts'], bundle: true, write: false, plugins: [fixturePlugin] })
+const staffEvents: { tenant: string; event: string; payload: { order: ReturnType<typeof orderEvent> } }[] = []
+const ordersFixture = { db, orderEvent, publish: (tenant: string, event: string, payload: { order: ReturnType<typeof orderEvent> }) => staffEvents.push({ tenant, event, payload }),
+  guard: () => ({ ok: true, session: { tenantId: actorTenant, kind: 'staff', subjectId: null,
+    permissions: ['orders.view', 'orders.create', 'orders.prepare', 'orders.ready', 'orders.serve'] } }) }
 runInNewContext(orderBundle.outputFiles[0].text, {
-  URL, Request, Response, Headers, console,
+  URL, Request, Response, Headers, console, crypto, TextEncoder,
   Deno: { serve: (handler: typeof route) => { ordersRoute = handler }, env: { get: () => undefined } },
-  fixture: { db, guard: () => ({ ok: true, session: { tenantId: tenant, kind: 'staff', subjectId: null,
-    permissions: ['orders.view', 'orders.prepare', 'orders.ready', 'orders.serve'] } }) },
+  fixture: ordersFixture,
 })
+
+const qrTable = randomUUID(), category = randomUUID(), dish = randomUUID()
+sql(`insert into public.tables(id,tenant_id,name,area,seats,qr_token) values ('${qrTable}','${tenant}','Table 42','Terrace',7,'qr-metadata-fixture');
+  insert into public.categories(id,tenant_id,name) values ('${category}','${tenant}','Fixture QR menu');
+  insert into public.menu_items(id,tenant_id,category_id,name,price) values ('${dish}','${tenant}','${category}','Fixture dish',100);
+  insert into public.settings(tenant_id,key,value) values ('${tenant}','auto_accept_orders','true') on conflict (tenant_id,key) do update set value=excluded.value;`)
+let bootstrapRoute!: typeof route
+const bootstrapBundle = await build({ entryPoints: ['supabase/functions/bootstrap/index.ts'], bundle: true, write: false, plugins: [fixturePlugin] })
+runInNewContext(bootstrapBundle.outputFiles[0].text, {
+  URL, Request, Response, Headers, console, crypto, TextEncoder,
+  Deno: { serve: (handler: typeof route) => { bootstrapRoute = handler }, env: { get: () => undefined } }, fixture: ordersFixture,
+})
+const snapshotBeforeOrders = await bootstrapRoute(new Request(`${rest}/functions/v1/bootstrap`))
+assert.ok(snapshotBeforeOrders.ok, await snapshotBeforeOrders.clone().text())
+const { serverTime: qrSince } = await snapshotBeforeOrders.json()
+assert.ok(Number.isFinite(Date.parse(qrSince)))
+const place = async (input: object) => {
+  const res = await ordersRoute(new Request(`${rest}/functions/v1/orders`, { method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ idempotencyKey: randomUUID(), items: [{menuItemId: dish, quantity: 1}], ...input }) }))
+  assert.equal(res.status, 201, await res.clone().text()); return res.json()
+}
+const qr = await place({ qrToken: 'qr-metadata-fixture' })
+sql(`update public.settings set value='false' where tenant_id='${tenant}' and key='auto_accept_orders'`)
+const qrSibling = await place({ qrToken: 'qr-metadata-fixture' })
+const pos = await place({ orderType: 'DINE_IN', tableId: qrTable })
+const qrNext = await place({ tableSessionToken: qr.sessionToken, orderType: 'TAKEAWAY' })
+assert.equal(qrNext.tableSessionId, qr.tableSessionId)
+assert.equal(qrNext.checkId, qr.checkId)
+assert.equal(new Set([qr, qrSibling, pos].map(o => o.tableSessionId)).size, 3)
+assert.equal(new Set([qr, qrSibling, pos].map(o => o.checkId)).size, 3)
+assert.equal(staffEvents.find(e => e.payload.order.id === qr.id)?.event, 'ORDER_CREATED')
+assert.equal(staffEvents.find(e => e.payload.order.id === qrSibling.id)?.event, 'ACTIVATION_REQUESTED')
+const syncQr = (since = qrSince) => ordersRoute(new Request(`${rest}/functions/v1/orders/sync?since=${encodeURIComponent(since)}`))
+const assertWorkspace = async (res: Response) => {
+  assert.ok(res.ok, await res.clone().text())
+  const snapshot = await res.json()
+  for (const [order, dinerNumber] of [[qr, 1], [qrSibling, 2], [pos, 3], [qrNext, 1]] as const) {
+    const row = snapshot.orders.find((o: {id: string}) => o.id === order.id)
+    for (const o of [order, row]) {
+      assert.equal(o.tableId, qrTable)
+      assert.equal(o.tableSessionId, order.tableSessionId)
+      assert.equal(o.orderType, 'DINE_IN')
+      assert.deepEqual([o.table.name, o.table.area, o.table.seats], ['Table 42', 'Terrace', 7])
+    }
+    assert.equal(row.table.qrToken, undefined)
+    assert.equal(snapshot.tableSessions[row.tableSessionId].dinerNumber, dinerNumber)
+  }
+}
+await assertWorkspace(await syncQr())
+await assertWorkspace(await bootstrapRoute(new Request(`${rest}/functions/v1/bootstrap`)))
+actorTenant = otherTenant
+assert.equal((await (await syncQr()).json()).orders.some((o: {tableId: string}) => o.tableId === qrTable), false)
+actorTenant = tenant
+console.log('PASS QR/POS metadata: first, held and repeat orders, bootstrap/delta parity, per-session checks, tenant and capability isolation')
+
+// Simulate a disconnected workspace whose backlog contains more than one page
+// at an identical Postgres timestamp, including fractional seconds.
+const backlog = sql(`with inserted as (
+  insert into public.orders (tenant_id,table_id,table_session_id,check_id,order_type,status,created_at,updated_at)
+  select '${tenant}','${qrTable}','${qr.tableSessionId}','${qr.checkId}','DINE_IN','PENDING',now()-interval '1 day',now()-interval '1 millisecond'
+  from generate_series(1,205) returning id, updated_at
+) select json_agg(id order by updated_at,id) from inserted`)
+failOrderContinuation = true
+const interrupted = await syncQr()
+assert.equal(interrupted.status, 500)
+assert.equal((await interrupted.json()).serverTime, undefined)
+failOrderContinuation = false
+const lateOrder = randomUUID()
+beforeOrderContinuation = () => {
+  // The write becomes visible after page one at a timestamp behind its keyset.
+  sql(`insert into public.orders (id,tenant_id,table_id,table_session_id,check_id,order_type,status,updated_at)
+    values ('${lateOrder}','${tenant}','${qrTable}','${qr.tableSessionId}','${qr.checkId}','DINE_IN','PENDING',now()-interval '10 seconds')`)
+}
+const retried = await syncQr()
+assert.ok(retried.ok, await retried.clone().text())
+const expectedIds = JSON.parse(backlog) as string[]
+const expectedSet = new Set(expectedIds)
+const drained = await retried.json()
+assert.deepEqual(drained.orders.filter((o: {id:string}) => expectedSet.has(o.id)).map((o: {id:string}) => o.id), expectedIds)
+assert.equal(drained.orders.some((o: {id:string}) => o.id === lateOrder), false)
+const replayed = await syncQr(drained.serverTime)
+assert.ok(replayed.ok, await replayed.clone().text())
+assert.equal((await replayed.json()).orders.some((o: {id:string}) => o.id === lateOrder), true)
+console.log('PASS delta keyset: 205 tied versions, failed continuation leaves cursor intact, retry drains all pages and replay picks up a concurrent write behind the keyset')
+
+sql(`update public.table_sessions set status='ENDED',ended_at=now() where id in ('${qr.tableSessionId}','${qrSibling.tableSessionId}','${pos.tableSessionId}')`)
+await assertWorkspace(await syncQr())
+await assertWorkspace(await bootstrapRoute(new Request(`${rest}/functions/v1/bootstrap`)))
+const nextVisit = await place({ qrToken: 'qr-metadata-fixture' })
+const afterClosure = await (await syncQr()).json()
+assert.equal(afterClosure.tableSessions[qr.tableSessionId].dinerNumber, 1)
+assert.equal(afterClosure.tableSessions[qrSibling.tableSessionId].dinerNumber, 2)
+assert.equal(afterClosure.tableSessions[pos.tableSessionId].dinerNumber, 3)
+assert.equal(afterClosure.tableSessions[nextVisit.tableSessionId].dinerNumber, null)
+console.log('PASS ended diner labels after final closure, bootstrap and a new independent visit')
+
 const secondOrder = randomUUID()
 sql(`insert into public.orders (id,tenant_id,table_id,table_session_id,check_id,status,items_total,discount,tax,service_charge,total)
   values ('${secondOrder}','${tenant}','${table}','${active.session}','${active.check}','PENDING',100,15,5,10,100);

@@ -95,6 +95,7 @@ export interface OrderItem {
 
 export interface Order {
   id: string
+  tenantId?: string
   /** The table sitting this order belongs to — the grouping key for a bill. */
   tableSessionId?: string | null
   /** The consolidated bill this order is part of. */
@@ -467,6 +468,12 @@ interface AppContextValue {
 
 const AppContext = createContext<AppContextValue | null>(null)
 
+function isNewerOrder(current: Order, incoming: Order) {
+  const currentTime = Date.parse(current.updatedAt ?? '')
+  const incomingTime = Date.parse(incoming.updatedAt ?? '')
+  return !Number.isFinite(currentTime) || incomingTime > currentTime
+}
+
 export function AppDataProvider({ children }: { children: ReactNode }) {
   // Unlock audio on the first interaction of any kind, once per load. Until
   // this happens a browser will not start an audio context at all, so the chime
@@ -491,9 +498,13 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
   const [tableSessions, setTableSessions] = useState<Record<string, TableSitting>>({})
   const syncOrdersRef = useRef<(() => void) | null>(null)
   const syncOrders = useCallback(() => syncOrdersRef.current?.(), [])
+  // Session/check summaries lack per-row versions. Discard a delta opened
+  // before a newer bootstrap or a locally confirmed settlement/deletion.
+  const workspaceRevision = useRef(0)
 
   const updateCheck = useCallback((checkId: string, patch: Partial<CheckSummary>) => {
     if (!checkId) return
+    workspaceRevision.current += 1
     setChecks((prev) => {
       const existing = prev[checkId]
       return {
@@ -535,23 +546,25 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
    * delta sync returned the same order, and the board announced it as new.
    */
   const knownOrderIds = useRef<Set<string>>(new Set())
-  // The delta sync asks for orders changed since this timestamp. It starts a
-  // minute in the past rather than at "now", because the bootstrap payload the
-  // page rendered from was fetched *before* this component mounted: an order
-  // that lands between those two moments is in neither, and the till never
-  // heard about it — no chime, no toast, nothing on the board until a reload.
-  // The overlap is harmless: orders the client already knows are skipped before
-  // anything is announced.
-  const lastSyncTimeRef = useRef<string>(new Date(Date.now() - 60_000).toISOString())
+  // The initial cursor comes from the start of the server's bootstrap read.
+  const lastSyncTimeRef = useRef<string | null>(null)
+  const syncTenantRef = useRef<string | null>(null)
+  const bootstrapGeneration = useRef(0)
+  const appliedDeltas = useRef(0)
   const isSyncingRef = useRef(false)
 
   const refresh = useCallback(async () => {
+    const generation = ++bootstrapGeneration.current
+    const deltaGeneration = appliedDeltas.current
+    const readRevision = workspaceRevision.current
+    const beforeOrders = new Map(dataRef.current?.orders.map(order => [order.id, order]))
     try {
       setError(null)
       setLoading(true)
       const headers: Record<string, string> = {}
       if (tenantId) headers['x-tenant-id'] = tenantId
       const res = await edgeFetch('/api/bootstrap', { headers })
+      if (generation !== bootstrapGeneration.current) return null
       if (res.status === 404) {
         setError('NO_TENANT')
         setLoading(false)
@@ -562,18 +575,48 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
       // needs a retry. All three used to read "Failed to load".
       await failIfNotOk(res, 'your restaurant')
       const json = await res.json()
-      setData(json)
-      if (json.tableSessions) setTableSessions(json.tableSessions)
-      if (json.checks) setChecks((prev) => ({ ...prev, ...json.checks }))
-      lastSyncTimeRef.current = new Date().toISOString()
+      if (generation !== bootstrapGeneration.current) return null
+      const cutoff = Number.isFinite(Date.parse(json.serverTime)) ? json.serverTime as string : null
+      const snapshotStartedAt = Date.parse(json.snapshotStartedAt)
+      const tenantChanged = syncTenantRef.current !== json.tenant.id
+      if (tenantChanged) {
+        syncTenantRef.current = json.tenant.id
+        lastSyncTimeRef.current = cutoff
+        knownOrderIds.current.clear()
+      }
+      const snapshotOrders = json.orders as Order[]
+      for (const order of snapshotOrders) knownOrderIds.current.add(order.id)
+      setData((prev) => {
+        if (!prev || tenantChanged || prev.tenant.id !== json.tenant.id) return json
+        const pending = new Map(prev.orders.map(order => [order.id, order]))
+        const orders = snapshotOrders.map((order) => {
+          const current = pending.get(order.id)
+          pending.delete(order.id)
+          return current && isNewerOrder(order, current) ? { ...order, ...current } : order
+        })
+        // Keep orders that arrived while bootstrap was in flight, not the
+        // entire old workspace window.
+        for (const order of pending.values()) {
+          const before = beforeOrders.get(order.id)
+          if (Date.parse(order.updatedAt ?? '') >= snapshotStartedAt ||
+            !before || (before !== order && isNewerOrder(before, order))) orders.unshift(order)
+        }
+        return { ...json, orders }
+      })
+      if (tenantChanged || (appliedDeltas.current === deltaGeneration && workspaceRevision.current === readRevision)) {
+        if (json.tableSessions) setTableSessions(json.tableSessions)
+        if (json.checks) setChecks((prev) => tenantChanged ? json.checks : { ...prev, ...json.checks })
+      }
+      workspaceRevision.current += 1
+      if (!tenantChanged) syncOrders()
       return json as AppData
     } catch (e) {
-      setError(describeFailure(e, 'your restaurant'))
+      if (generation === bootstrapGeneration.current) setError(describeFailure(e, 'your restaurant'))
       return null
     } finally {
-      setLoading(false)
+      if (generation === bootstrapGeneration.current) setLoading(false)
     }
-  }, [tenantId])
+  }, [tenantId, syncOrders])
 
   useEffect(() => {
     refresh()
@@ -636,7 +679,7 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
     if (isBrandNew) knownOrderIds.current.add(order.id)
 
     setData((prev) => {
-      if (!prev) return prev
+      if (!prev || (order.tenantId && order.tenantId !== prev.tenant.id)) return prev
       const existingIdx = prev.orders.findIndex((o) => o.id === order.id)
       const existing = existingIdx >= 0 ? prev.orders[existingIdx] : null
 
@@ -647,11 +690,7 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
       // a completed order growing its "Mark Ready" button again. Same-version
       // replays are skipped too; `force` is reserved for an explicit rollback,
       // which must always be allowed to restore its snapshot.
-      if (
-        existing && !opts?.force &&
-        existing.updatedAt && order.updatedAt &&
-        new Date(order.updatedAt).getTime() <= new Date(existing.updatedAt).getTime()
-      ) {
+      if (existing && !opts?.force && !isNewerOrder(existing, order)) {
         return prev
       }
 
@@ -713,6 +752,7 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
 
   const removeOrder = useCallback((orderId: string) => {
     if (!orderId) return
+    workspaceRevision.current += 1
     knownOrderIds.current.delete(orderId)
     recentNotifiedIds.current.delete(orderId)
     setData((prev) =>
@@ -781,6 +821,7 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
           } else if (event.data.type === 'ORDER_DELETED' && event.data.order?.id) {
             removeOrder(event.data.order.id)
           } else if (event.data.type === 'CHECK_UPDATED' || event.data.type === 'SESSION_ENDED' || event.data.type === 'SESSION_UPDATED' || event.data.type === 'CHECK_SETTLED') {
+            workspaceRevision.current += 1
             if (event.data.sessionId && (event.data.type === 'SESSION_ENDED' || (event.data.type === 'SESSION_UPDATED' && event.data.status === 'ENDED'))) {
               setTableSessions((prev) => ({
                 ...prev,
@@ -822,12 +863,20 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
       if (typeof document !== 'undefined' && document.hidden) return
       if (isSyncingRef.current) { syncQueued = true; return }
       isSyncingRef.current = true
+      const readRevision = workspaceRevision.current
       try {
+        const query = new URLSearchParams({ tenantId: activeTenantId })
         const since = lastSyncTimeRef.current
-        const res = await edgeFetch(`/api/orders/sync?tenantId=${encodeURIComponent(activeTenantId)}&since=${encodeURIComponent(since)}`)
+        if (since) query.set('since', since)
+        const res = await edgeFetch(`/api/orders/sync?${query}`)
         if (res.ok && !isCancelled) {
           const json = await res.json()
-          if (isCancelled) return
+          if (isCancelled || syncTenantRef.current !== activeTenantId) return
+          if (readRevision !== workspaceRevision.current) {
+            syncQueued = true
+            return // Retry from the same watermark, not the discarded response.
+          }
+          appliedDeltas.current += 1
           if (json.orders && Array.isArray(json.orders)) {
             for (const ord of json.orders) {
               addOrUpdateOrder(ord, true)
@@ -892,7 +941,7 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
               return { ...prev, summary: { ...prev.summary, ...json.summary } }
             })
           }
-          if (json.serverTime) {
+          if (Number.isFinite(Date.parse(json.serverTime))) {
             lastSyncTimeRef.current = json.serverTime
           }
         }

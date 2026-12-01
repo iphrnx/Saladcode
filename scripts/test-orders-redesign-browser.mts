@@ -9,6 +9,7 @@ import { build } from 'esbuild'
 import postcss from 'postcss'
 import tailwind from '@tailwindcss/postcss'
 
+const qrMetadata = process.env.TEST_QR_METADATA === '1'
 const fixture = `
 import {useSyncExternalStore} from 'react';
 const cases = ['active','paid','cancelled','refunded'];
@@ -127,8 +128,72 @@ export const edgeFetch = async (path, options) => {
   if (url.searchParams.get('format') === 'document') return Response.json({restaurant,billNumber:c.invoiceNumber,invoiceNumber:c.invoiceNumber,invoiceDate:'2026-11-29T06:40:00Z',orderNumber:order.orderNumber,orderType:order.orderType,table:order.table,items:order.items.map(i=>({...i,unitPrice:i.price,total:i.price})),subtotal:1050,taxableAmount:1050,discount:0,taxBreakup:{cgstRate:2.5,sgstRate:2.5,cgstAmount:26.25,sgstAmount:26.25,totalTax:52.5},serviceCharge:21,grandTotal:1123.5,paymentStatus:'PAID',paymentMethod:'CASH',terms:['Thank you!'],refund});
   return Response.json({checkId,status:c.status,invoiceNumber:c.invoiceNumber,invoiceDate:'2026-11-29T06:40:00Z',closedAt:'2026-11-29T06:40:00Z', refund, totals:{...c,discount:0},orders:[order],payments:[{status:'SUCCEEDED',amount:checkout&&checkId==='active-check'?c.paid:1123.5,method:'CASH',createdAt:'2026-11-29T06:40:00Z'}]});
 };`
-const bundled = await build({ stdin: { contents: `import {createRoot} from 'react-dom/client';import {Toaster} from 'sonner';import {OrdersView} from './src/components/views/orders';createRoot(document.getElementById('root')).render(<><OrdersView />{location.search.includes('inline') && <Toaster />}</>)`, loader: 'tsx', resolveDir: process.cwd() }, bundle: true, jsx: 'automatic', write: false, define: { 'process.env': '{}' }, plugins: [{ name: 'local-fixtures', setup(plugin) {
-  plugin.onResolve({ filter: /^(?:@\/(?:components\/app\/data-context|lib\/edge)|next\/navigation)$/ }, () => ({ path: 'fixture', namespace: 'test' }))
+const qrTransport = `
+export const onForbidden=()=>()=>{};
+export const edgeUrl=path=>path;
+const handlers = {};
+let subscribed;
+export const createClient=()=>({channel:()=>({
+  on(kind, filter, cb){ handlers[filter.event]=cb; return this; },
+  subscribe(cb){ subscribed=cb;queueMicrotask(()=>cb('SUBSCRIBED'));return this; }
+}),removeChannel:async()=>{}});
+const t0='2026-11-29T06:20:00.000Z', t1='2026-11-29T06:20:01.000Z', t2='2026-11-29T06:20:02.000Z';
+const table={id:'table',name:'Table 42',area:'Terrace',seats:7};
+const make=(id,num,session,updatedAt,status='PENDING')=>({id,tenantId:'fixture',orderNumber:num,table,tableId:table.id,tableSessionId:session+'-session',
+  orderType:'DINE_IN',status,updatedAt,createdAt:t1,items:[],itemsTotal:100,total:100,discount:0,tax:0,paymentStatus:'UNPAID'});
+const pos=make('pos',10,'pos',t0), first=make('qr-first',11,'qr',t1), second=make('qr-repeat',12,'qr',t2);
+const makeSession=(id,dinerNumber)=>({id:id+'-session',tableId:table.id,status:'ACTIVE',startedAt:t0,endedAt:null,dinerNumber});
+const state=()=>({orders:[pos,first,...(sessionStorage.getItem('qr-repeat')?[second]:[])],tableSessions:{'pos-session':makeSession('pos',1),'qr-session':makeSession('qr',2)}});
+let staleNext=false, failNext=false, holdDelta=false, pendingDelta, pendingBootstrap, bootstrapCount=0;
+let settled=false;
+const endedState=()=>{
+  const rows=state();
+  if(settled) rows.tableSessions['qr-session']={...rows.tableSessions['qr-session'],status:'ENDED',endedAt:t2};
+  return rows;
+};
+window.qrSync={
+  counts:{delta:0,bootstrap:0},
+  cursors:[],
+  event(name){handlers[name]({payload:{order:{id:first.id,status:'PENDING',updatedAt:t1}}});},
+  stale(){staleNext=true;this.event('ORDER_UPDATED');},
+  fail(){failNext=true;this.event('ORDER_UPDATED');},
+  resume(){sessionStorage.setItem('qr-repeat','1');subscribed('SUBSCRIBED');},
+  finishBootstrap(){pendingBootstrap?.();},
+  hold(){holdDelta=true;this.event('ORDER_UPDATED');},
+  isHolding(){return Boolean(pendingDelta);},
+  settle(){settled=true;},
+  finishDelta(){pendingDelta?.();pendingDelta=undefined;},
+};
+export async function edgeFetch(path){
+  if(path==='/api/bootstrap'){
+    window.qrSync.counts.bootstrap=++bootstrapCount;
+    const rows=bootstrapCount>=3?endedState():bootstrapCount===1&&sessionStorage.getItem('qr-repeat')?state():{orders:[pos],tableSessions:{'pos-session':makeSession('pos',null)}};
+    if(bootstrapCount===2)await new Promise(resolve=>{pendingBootstrap=resolve});
+    return Response.json({ ...rows, serverTime:t0, snapshotStartedAt:t0, checks:{}, tables:[], menuItems:[], tenant:{id:'fixture',name:'Cafe',currencySymbol:'₹'},
+      realtimeTopic:'fixture-topic',settings:{pref_sound_alerts:'false'},permissions:['orders.view','orders.create'] });
+  }
+  if(path.startsWith('/api/orders/sync?')){
+    window.qrSync.counts.delta++;
+    const since=new URL(path,location.origin).searchParams.get('since');
+    window.qrSync.cursors.push(since);
+    if(failNext){failNext=false;return Response.json({serverTime:t2},{status:503});}
+    const rows=endedState();
+    if(holdDelta){holdDelta=false;await new Promise(resolve=>{pendingDelta=resolve});}
+    const stale=staleNext;
+    const orders=stale?[{...first,status:'READY',updatedAt:'2026-11-29T06:19:59.000Z',table:null}]:rows.orders.filter(o=>o.updatedAt>=since);
+    staleNext=false;
+    return Response.json({...rows,orders,serverTime:stale||since===t2?t2:t1});
+  }
+  return Response.json({}, {status:404});
+}`
+const bundled = await build({ stdin: { contents: qrMetadata
+  ? `import {createRoot} from 'react-dom/client';import {OrdersView} from './src/components/views/orders';import {AppDataProvider,useApp} from './src/components/app/data-context';function Test(){const {refresh}=useApp();window.refreshWorkspace=refresh;return <OrdersView/>}createRoot(document.getElementById('root')).render(<AppDataProvider><Test/></AppDataProvider>)`
+  : `import {createRoot} from 'react-dom/client';import {Toaster} from 'sonner';import {OrdersView} from './src/components/views/orders';createRoot(document.getElementById('root')).render(<><OrdersView />{location.search.includes('inline') && <Toaster />}</>)`, loader: 'tsx', resolveDir: process.cwd() }, bundle: true, jsx: 'automatic', write: false, define: { 'process.env': '{}' }, plugins: [{ name: 'local-fixtures', setup(plugin) {
+  if (qrMetadata) {
+    plugin.onResolve({ filter: /^@\/lib\/(?:edge|supabase\/client)$/ }, () => ({ path: 'qr', namespace: 'test' }))
+    plugin.onLoad({ filter: /^qr$/, namespace: 'test' }, () => ({ contents: qrTransport }))
+    plugin.onResolve({ filter: /^next\/navigation$/ }, () => ({ path: 'fixture', namespace: 'test' }))
+  } else plugin.onResolve({ filter: /^(?:@\/(?:components\/app\/data-context|lib\/edge)|next\/navigation)$/ }, () => ({ path: 'fixture', namespace: 'test' }))
   plugin.onLoad({ filter: /^fixture$/, namespace: 'test' }, () => ({ contents: fixture, resolveDir: process.cwd() }))
 } }] })
 const css = await postcss([tailwind({ base: process.cwd() })]).process(await readFile('src/app/globals.css', 'utf8'), { from: 'src/app/globals.css' })
@@ -251,17 +316,19 @@ try {
     process.exitCode = 0
   } else {
   await cdp('Emulation.setDeviceMetricsOverride', { width: 375, height: 812, deviceScaleFactor: 1, mobile: true })
-  await cdp('Page.navigate', { url: `http://127.0.0.1:${addr.port}/` })
-  await wait(async () => {
-    if (browserErrors.length) throw new Error(browserErrors.join('\n'))
-    return js(`document.querySelectorAll('[data-session-card]').length===4 && document.body.innerText.includes('Refund Completed')`)
-  })
   const text = (id: string, selector: string) => js(`document.querySelector('[data-session-card="${id}-session"] ${selector}').innerText`)
-  assert.match(await text('active', '[aria-label="Bill totals"]'), /^Total\s+₹1,123\.50\s+Due\s+₹1,123\.50\s+(?:Payment status\s+)?Due$/)
-  assert.match(await text('paid', '[aria-label="Bill totals"]'), /Paid\s+₹1,123\.50/)
-  assert.match(await text('cancelled', '[aria-label="Bill totals"]'), /Due\s+₹0\.00[\s\S]+Cancelled/)
-  assert.match(await text('refunded', '[aria-label="Bill totals"]'), /Refunded\s+₹1,123\.50/)
-  assert.equal(await js(`document.querySelector('[data-session-card="active-session"] button[disabled]')?.innerText`), 'Complete & Pay')
+  if (!qrMetadata) {
+    await cdp('Page.navigate', { url: `http://127.0.0.1:${addr.port}/` })
+    await wait(async () => {
+      if (browserErrors.length) throw new Error(browserErrors.join('\n'))
+      return js(`document.querySelectorAll('[data-session-card]').length===4 && document.body.innerText.includes('Refund Completed')`)
+    })
+    assert.match(await text('active', '[aria-label="Bill totals"]'), /^Total\s+₹1,123\.50\s+Due\s+₹1,123\.50\s+(?:Payment status\s+)?Due$/)
+    assert.match(await text('paid', '[aria-label="Bill totals"]'), /Paid\s+₹1,123\.50/)
+    assert.match(await text('cancelled', '[aria-label="Bill totals"]'), /Due\s+₹0\.00[\s\S]+Cancelled/)
+    assert.match(await text('refunded', '[aria-label="Bill totals"]'), /Refunded\s+₹1,123\.50/)
+    assert.equal(await js(`document.querySelector('[data-session-card="active-session"] button[disabled]')?.innerText`), 'Complete & Pay')
+  }
   const click = async (target: string) => {
     const p = await wait(() => js(`(() => { const el=${target};if(!el)return null;const layer=el.closest('[role=dialog],[role=menu]');if(layer?.getAnimations().some(a=>a.playState==='running'))return null;el.scrollIntoView({block:'center',behavior:'instant'});const b=el.getBoundingClientRect();const x=b.x+b.width/2,y=b.y+b.height/2;return el.contains(document.elementFromPoint(x,y))?{x,y}:null; })()`)).catch(async () => {
       const state = await js(`Array.from(document.querySelectorAll('[role=dialog] button')).map(b=>[b.innerText,b.getAttribute('aria-label'),b.disabled,b.getBoundingClientRect().toJSON()])`)
@@ -287,7 +354,51 @@ try {
     for (const type of ['keyDown', 'keyUp']) await cdp('Input.dispatchKeyEvent', { type, key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
     await wait(() => js(`!document.querySelector('[role=dialog]')`))
   }
-  if (process.env.TEST_ORDERS_CHECKOUT === '1') {
+  if (qrMetadata) {
+    await cdp('Page.navigate', { url:`http://127.0.0.1:${addr.port}/?qr-metadata` })
+    await wait(() => js(`document.querySelector('[data-session-card="qr-session"] h3')?.textContent === 'Table 42 · Diner 2'`))
+    assert.equal(await text('pos','h3'), 'Table 42 · Diner 1')
+    assert.match(await text('qr','h3 + p'), /Terrace • 7 Seats • Dine In/)
+    assert.equal(await js(`window.qrSync.counts.bootstrap`), 1)
+    assert.equal(await js(`window.qrSync.cursors[0]`), '2026-11-29T06:20:00.000Z')
+    await js(`window.refreshWorkspace();void 0`)
+    await wait(() => js(`window.qrSync.counts.bootstrap===2`))
+    const failedAt = await js(`window.qrSync.cursors.length`)
+    await js(`window.qrSync.fail()`)
+    await wait(() => js(`window.qrSync.cursors.length > ${failedAt}`))
+    assert.equal(await js(`Boolean(document.querySelector('[data-order-row="qr-repeat"]'))`), false)
+    await js(`window.qrSync.resume()`)
+    await wait(() => js(`Boolean(document.querySelector('[data-session-card="qr-session"] [data-order-row="qr-repeat"]'))`))
+    assert.equal(await js(`window.qrSync.cursors[${failedAt}] === window.qrSync.cursors[${failedAt + 1}]`), true)
+    await js(`window.qrSync.finishBootstrap()`)
+    await wait(() => js(`window.qrSync.counts.delta>=3`))
+    assert.equal(await text('qr','h3'), 'Table 42 · Diner 2')
+    const deltas = await js(`window.qrSync.counts.delta`)
+    await js(`window.qrSync.stale()`)
+    await wait(() => js(`window.qrSync.counts.delta>${deltas}`))
+    await js(`window.qrSync.event('ORDER_UPDATED')`)
+    await wait(() => js(`window.qrSync.cursors.at(-1)==='2026-11-29T06:20:02.000Z'`))
+    assert.match(await text('qr','[data-order-row="qr-first"] button[aria-controls]'), /Pending/)
+    assert.match(await text('qr','h3 + p'), /Terrace • 7 Seats • Dine In/)
+    await js(`window.qrSync.hold()`)
+    await wait(() => js(`window.qrSync.isHolding()`))
+    await js(`window.qrSync.settle();window.refreshWorkspace();void 0`)
+    const ended = () => js(`document.querySelector('[data-session-card="qr-session"]')?.innerText.includes('Session ended')`)
+    await wait(ended)
+    // A delta read before the newer bootstrap must not reopen the session.
+    const beforeRetry = await js(`window.qrSync.cursors.length`)
+    await js(`window.qrSync.finishDelta()`)
+    await wait(async () => {
+      assert.equal(await ended(), true)
+      return js(`window.qrSync.cursors.length > ${beforeRetry}`)
+    })
+    assert.equal(await js(`window.qrSync.cursors[${beforeRetry - 1}] === window.qrSync.cursors[${beforeRetry}]`), true)
+    await cdp('Page.reload')
+    await wait(() => js(`Boolean(document.querySelector('[data-session-card="qr-session"] [data-order-row="qr-repeat"]'))`))
+    assert.equal(await text('qr','h3'), 'Table 42 · Diner 2')
+    assert.equal(await text('pos','h3'), 'Table 42 · Diner 1')
+    console.log('PASS workspace provider: QR metadata on initial delta, reconnect/repeat order, failed cursor retry, stale bootstrap/delta in both directions and independent POS diner')
+  } else if (process.env.TEST_ORDERS_CHECKOUT === '1') {
     const url = `http://127.0.0.1:${addr.port}/?checkout`
     const card = '[data-session-card="active-session"]'
     const pay = textTarget(`${card} button`, 'Complete & Pay')

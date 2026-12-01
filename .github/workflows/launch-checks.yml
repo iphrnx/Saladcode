@@ -54,6 +54,7 @@ jobs:
           TEST_INLINE_ORDERS=1 ./node_modules/.bin/tsx scripts/test-orders-redesign-browser.mts
           TEST_INLINE_ORDERS=1 TEST_ORDERS_WIDTH=1280 ./node_modules/.bin/tsx scripts/test-orders-redesign-browser.mts
           TEST_ORDERS_CHECKOUT=1 ./node_modules/.bin/tsx scripts/test-orders-redesign-browser.mts
+          TEST_QR_METADATA=1 ./node_modules/.bin/tsx scripts/test-orders-redesign-browser.mts
   migration-rehearsal:
     runs-on: ubuntu-latest
     timeout-minutes: 15
