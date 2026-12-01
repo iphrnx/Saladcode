@@ -1,5 +1,9 @@
 import { hasEffectivePermission } from "./permissions.ts";
 
+// Both the bootstrap handoff and each delta replay recent writes so a commit
+// that overlaps the read is still eligible on the next authenticated sync.
+export const ORDERS_SYNC_REPLAY_MS = 30_000;
+
 /** Shared projection for authenticated workspace order reads. QR capabilities
  * are never needed in an embedded table; the QR screen has its own guard. */
 export function workspaceOrderReadScope(permissions: readonly string[]) {

@@ -729,6 +729,11 @@ export function PublicMenu() {
       })
       .subscribe((status: string) => {
         isRealtimeConnectedRef.current = status === 'SUBSCRIBED'
+        if (status === 'SUBSCRIBED') {
+          // Broadcasts missed during reconnect are not replayed.
+          setOrdersRefreshKey((k) => k + 1)
+          if (billOpenRef.current) setBillRefreshKey((k) => k + 1)
+        }
       })
     return () => {
       isRealtimeConnectedRef.current = false

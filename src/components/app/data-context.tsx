@@ -95,6 +95,7 @@ export interface OrderItem {
 
 export interface Order {
   id: string
+  tenantId?: string
   /** The table sitting this order belongs to — the grouping key for a bill. */
   tableSessionId?: string | null
   /** The consolidated bill this order is part of. */
@@ -209,6 +210,7 @@ export interface CheckSummary {
   anchorSessionId?: string | null
   orderCount: number
   allServed?: boolean
+  unservedOrders?: { id: string; updatedAt: string }[]
   orderSessionIds?: Array<string | null>
   /** Before tax: item prices less discount, as the server sums them. */
   subtotal?: number
@@ -236,6 +238,7 @@ export interface TableSitting {
   status: string
   startedAt: string
   endedAt: string | null
+  dinerNumber?: number | null
 }
 
 export interface SubscriptionState {
@@ -425,6 +428,7 @@ interface AppContextValue {
   tenantId: string | null
   setTenantId: (id: string) => void
   refresh: () => Promise<any>
+  syncOrders: () => void
   addOrUpdateOrder: (order: Order, notify?: boolean, opts?: { force?: boolean }) => void
   removeOrder: (orderId: string) => void
   /**
@@ -464,6 +468,12 @@ interface AppContextValue {
 
 const AppContext = createContext<AppContextValue | null>(null)
 
+function isNewerOrder(current: Order, incoming: Order) {
+  const currentTime = Date.parse(current.updatedAt ?? '')
+  const incomingTime = Date.parse(incoming.updatedAt ?? '')
+  return !Number.isFinite(currentTime) || incomingTime > currentTime
+}
+
 export function AppDataProvider({ children }: { children: ReactNode }) {
   // Unlock audio on the first interaction of any kind, once per load. Until
   // this happens a browser will not start an audio context at all, so the chime
@@ -486,9 +496,15 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
   const [checks, setChecks] = useState<Record<string, CheckSummary>>({})
   /** The sittings themselves, keyed by session id — start, status, end. */
   const [tableSessions, setTableSessions] = useState<Record<string, TableSitting>>({})
+  const syncOrdersRef = useRef<(() => void) | null>(null)
+  const syncOrders = useCallback(() => syncOrdersRef.current?.(), [])
+  // Session/check summaries lack per-row versions. Discard a delta opened
+  // before a newer bootstrap or a locally confirmed settlement/deletion.
+  const workspaceRevision = useRef(0)
 
   const updateCheck = useCallback((checkId: string, patch: Partial<CheckSummary>) => {
     if (!checkId) return
+    workspaceRevision.current += 1
     setChecks((prev) => {
       const existing = prev[checkId]
       return {
@@ -530,23 +546,25 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
    * delta sync returned the same order, and the board announced it as new.
    */
   const knownOrderIds = useRef<Set<string>>(new Set())
-  // The delta sync asks for orders changed since this timestamp. It starts a
-  // minute in the past rather than at "now", because the bootstrap payload the
-  // page rendered from was fetched *before* this component mounted: an order
-  // that lands between those two moments is in neither, and the till never
-  // heard about it — no chime, no toast, nothing on the board until a reload.
-  // The overlap is harmless: orders the client already knows are skipped before
-  // anything is announced.
-  const lastSyncTimeRef = useRef<string>(new Date(Date.now() - 60_000).toISOString())
+  // The initial cursor comes from the start of the server's bootstrap read.
+  const lastSyncTimeRef = useRef<string | null>(null)
+  const syncTenantRef = useRef<string | null>(null)
+  const bootstrapGeneration = useRef(0)
+  const appliedDeltas = useRef(0)
   const isSyncingRef = useRef(false)
 
   const refresh = useCallback(async () => {
+    const generation = ++bootstrapGeneration.current
+    const deltaGeneration = appliedDeltas.current
+    const readRevision = workspaceRevision.current
+    const beforeOrders = new Map(dataRef.current?.orders.map(order => [order.id, order]))
     try {
       setError(null)
       setLoading(true)
       const headers: Record<string, string> = {}
       if (tenantId) headers['x-tenant-id'] = tenantId
       const res = await edgeFetch('/api/bootstrap', { headers })
+      if (generation !== bootstrapGeneration.current) return null
       if (res.status === 404) {
         setError('NO_TENANT')
         setLoading(false)
@@ -557,18 +575,48 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
       // needs a retry. All three used to read "Failed to load".
       await failIfNotOk(res, 'your restaurant')
       const json = await res.json()
-      setData(json)
-      if (json.tableSessions) setTableSessions(json.tableSessions)
-      if (json.checks) setChecks((prev) => ({ ...prev, ...json.checks }))
-      lastSyncTimeRef.current = new Date().toISOString()
+      if (generation !== bootstrapGeneration.current) return null
+      const cutoff = Number.isFinite(Date.parse(json.serverTime)) ? json.serverTime as string : null
+      const snapshotStartedAt = Date.parse(json.snapshotStartedAt)
+      const tenantChanged = syncTenantRef.current !== json.tenant.id
+      if (tenantChanged) {
+        syncTenantRef.current = json.tenant.id
+        lastSyncTimeRef.current = cutoff
+        knownOrderIds.current.clear()
+      }
+      const snapshotOrders = json.orders as Order[]
+      for (const order of snapshotOrders) knownOrderIds.current.add(order.id)
+      setData((prev) => {
+        if (!prev || tenantChanged || prev.tenant.id !== json.tenant.id) return json
+        const pending = new Map(prev.orders.map(order => [order.id, order]))
+        const orders = snapshotOrders.map((order) => {
+          const current = pending.get(order.id)
+          pending.delete(order.id)
+          return current && isNewerOrder(order, current) ? { ...order, ...current } : order
+        })
+        // Keep orders that arrived while bootstrap was in flight, not the
+        // entire old workspace window.
+        for (const order of pending.values()) {
+          const before = beforeOrders.get(order.id)
+          if (Date.parse(order.updatedAt ?? '') >= snapshotStartedAt ||
+            !before || (before !== order && isNewerOrder(before, order))) orders.unshift(order)
+        }
+        return { ...json, orders }
+      })
+      if (tenantChanged || (appliedDeltas.current === deltaGeneration && workspaceRevision.current === readRevision)) {
+        if (json.tableSessions) setTableSessions(json.tableSessions)
+        if (json.checks) setChecks((prev) => tenantChanged ? json.checks : { ...prev, ...json.checks })
+      }
+      workspaceRevision.current += 1
+      if (!tenantChanged) syncOrders()
       return json as AppData
     } catch (e) {
-      setError(describeFailure(e, 'your restaurant'))
+      if (generation === bootstrapGeneration.current) setError(describeFailure(e, 'your restaurant'))
       return null
     } finally {
-      setLoading(false)
+      if (generation === bootstrapGeneration.current) setLoading(false)
     }
-  }, [tenantId])
+  }, [tenantId, syncOrders])
 
   useEffect(() => {
     refresh()
@@ -631,7 +679,7 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
     if (isBrandNew) knownOrderIds.current.add(order.id)
 
     setData((prev) => {
-      if (!prev) return prev
+      if (!prev || (order.tenantId && order.tenantId !== prev.tenant.id)) return prev
       const existingIdx = prev.orders.findIndex((o) => o.id === order.id)
       const existing = existingIdx >= 0 ? prev.orders[existingIdx] : null
 
@@ -642,11 +690,7 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
       // a completed order growing its "Mark Ready" button again. Same-version
       // replays are skipped too; `force` is reserved for an explicit rollback,
       // which must always be allowed to restore its snapshot.
-      if (
-        existing && !opts?.force &&
-        existing.updatedAt && order.updatedAt &&
-        new Date(order.updatedAt).getTime() <= new Date(existing.updatedAt).getTime()
-      ) {
+      if (existing && !opts?.force && !isNewerOrder(existing, order)) {
         return prev
       }
 
@@ -708,6 +752,7 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
 
   const removeOrder = useCallback((orderId: string) => {
     if (!orderId) return
+    workspaceRevision.current += 1
     knownOrderIds.current.delete(orderId)
     recentNotifiedIds.current.delete(orderId)
     setData((prev) =>
@@ -756,9 +801,13 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
     if (!activeTenantId || !canUseRealtime) return
 
     let bc: BroadcastChannel | null = null
-    let pollTimer: NodeJS.Timeout | null = null
     let realtimeDebounce: NodeJS.Timeout | null = null
     let isCancelled = false
+    const requestSync = () => {
+      if (isCancelled) return
+      if (realtimeDebounce) clearTimeout(realtimeDebounce)
+      realtimeDebounce = setTimeout(runDeltaSync, 150)
+    }
 
     // 1. Cross-Tab Broadcast Channel (instantaneous local sync)
     try {
@@ -768,10 +817,11 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
           if (!event.data || isCancelled) return
           if (event.data.tenantId && event.data.tenantId !== activeTenantId) return
           if (event.data.type === 'ORDER_CREATED' || event.data.type === 'ORDER_UPDATED') {
-            addOrUpdateOrder(event.data.order, event.data.type === 'ORDER_CREATED')
+            requestSync()
           } else if (event.data.type === 'ORDER_DELETED' && event.data.order?.id) {
             removeOrder(event.data.order.id)
           } else if (event.data.type === 'CHECK_UPDATED' || event.data.type === 'SESSION_ENDED' || event.data.type === 'SESSION_UPDATED' || event.data.type === 'CHECK_SETTLED') {
+            workspaceRevision.current += 1
             if (event.data.sessionId && (event.data.type === 'SESSION_ENDED' || (event.data.type === 'SESSION_UPDATED' && event.data.status === 'ENDED'))) {
               setTableSessions((prev) => ({
                 ...prev,
@@ -805,17 +855,28 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
     // 3. Adaptive Periodic Delta Sync with Request Deduplication & Visibility Awareness
     let isRealtimeHealthy = false
     let syncTimer: NodeJS.Timeout | null = null
-    const recentBroadcastOrderIds = new Map<string, number>()
+    let syncQueued = false
+    syncOrdersRef.current = requestSync
 
     const runDeltaSync = async () => {
-      if (isCancelled || !canReadOrders || isSyncingRef.current) return
+      if (isCancelled || !canReadOrders) return
       if (typeof document !== 'undefined' && document.hidden) return
+      if (isSyncingRef.current) { syncQueued = true; return }
       isSyncingRef.current = true
+      const readRevision = workspaceRevision.current
       try {
+        const query = new URLSearchParams({ tenantId: activeTenantId })
         const since = lastSyncTimeRef.current
-        const res = await edgeFetch(`/api/orders/sync?tenantId=${encodeURIComponent(activeTenantId)}&since=${encodeURIComponent(since)}`)
-        if (res.ok) {
+        if (since) query.set('since', since)
+        const res = await edgeFetch(`/api/orders/sync?${query}`)
+        if (res.ok && !isCancelled) {
           const json = await res.json()
+          if (isCancelled || syncTenantRef.current !== activeTenantId) return
+          if (readRevision !== workspaceRevision.current) {
+            syncQueued = true
+            return // Retry from the same watermark, not the discarded response.
+          }
+          appliedDeltas.current += 1
           if (json.orders && Array.isArray(json.orders)) {
             for (const ord of json.orders) {
               addOrUpdateOrder(ord, true)
@@ -838,6 +899,8 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
                   p.orderCount !== cur.orderCount ||
                   p.sessionId !== cur.sessionId || p.anchorSessionId !== cur.anchorSessionId ||
                   p.allServed !== cur.allServed || p.subtotal !== cur.subtotal ||
+                  p.unservedOrders?.length !== cur.unservedOrders?.length ||
+                  p.unservedOrders?.some((o, i) => o.id !== cur.unservedOrders?.[i]?.id || o.updatedAt !== cur.unservedOrders?.[i]?.updatedAt) ||
                   p.tax !== cur.tax || p.serviceCharge !== cur.serviceCharge ||
                   (p.orderSessionIds === undefined) !== (cur.orderSessionIds === undefined) ||
                   p.orderSessionIds?.length !== cur.orderSessionIds?.length ||
@@ -858,7 +921,7 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
               for (const [k, v] of Object.entries(json.tableSessions)) {
                 const p = prev[k]
                 const cur = v as any
-                if (!p || p.status !== cur.status || p.endedAt !== cur.endedAt || p.tableId !== cur.tableId) {
+                if (!p || p.status !== cur.status || p.endedAt !== cur.endedAt || p.tableId !== cur.tableId || p.dinerNumber !== cur.dinerNumber) {
                   changed = true
                   break
                 }
@@ -878,7 +941,7 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
               return { ...prev, summary: { ...prev.summary, ...json.summary } }
             })
           }
-          if (json.serverTime) {
+          if (Number.isFinite(Date.parse(json.serverTime))) {
             lastSyncTimeRef.current = json.serverTime
           }
         }
@@ -886,6 +949,7 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
         // ignore network hiccups
       } finally {
         isSyncingRef.current = false
+        if (syncQueued && !isCancelled) { syncQueued = false; requestSync() }
       }
     }
 
@@ -925,40 +989,12 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
             removeOrder(payload.old.id)
             return
           }
-          // If the order was already authoritatively applied via instant broadcast within the last 2s,
-          // skip triggering a duplicate delta sync run for this CDC event.
-          const changedId = payload?.new?.id
-          if (changedId && recentBroadcastOrderIds.has(changedId)) {
-            const ts = recentBroadcastOrderIds.get(changedId)!
-            if (Date.now() - ts < 2500) {
-              return
-            }
-          }
-          if (realtimeDebounce) clearTimeout(realtimeDebounce)
-          realtimeDebounce = setTimeout(runDeltaSync, 150)
+          requestSync()
         }
       )
-      // Instant realtime broadcast events from Edge Functions (ORDER_UPDATED, ORDER_CREATED, ORDER_DELETED)
-      .on('broadcast', { event: 'ORDER_UPDATED' }, (msg: any) => {
-        if (isCancelled) return
-        const ord = msg?.payload?.order
-        if (ord?.id) {
-          recentBroadcastOrderIds.set(ord.id, Date.now())
-          addOrUpdateOrder(ord)
-        } else {
-          void runDeltaSync()
-        }
-      })
-      .on('broadcast', { event: 'ORDER_CREATED' }, (msg: any) => {
-        if (isCancelled) return
-        const ord = msg?.payload?.order
-        if (ord?.id) {
-          recentBroadcastOrderIds.set(ord.id, Date.now())
-          addOrUpdateOrder(ord, true)
-        } else {
-          void runDeltaSync()
-        }
-      })
+      // Broadcasts are signals, not complete rows (e.g. no KOT metadata).
+      .on('broadcast', { event: 'ORDER_UPDATED' }, requestSync)
+      .on('broadcast', { event: 'ORDER_CREATED' }, requestSync)
       .on('broadcast', { event: 'ORDER_DELETED' }, (msg: any) => {
         if (isCancelled) return
         const ordId = msg?.payload?.order?.id
@@ -991,6 +1027,7 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
       .on('broadcast', { event: 'ACTIVATION_REQUESTED' }, (msg: any) => {
         if (isCancelled) return
         setSessionRevision((n) => n + 1)
+        requestSync()
         // Optional by design: a browser that has never been interacted with
         // cannot play audio, and this is a nudge, not a requirement.
         if (typeof window !== 'undefined' && isSoundAlertsEnabled()) {
@@ -1003,6 +1040,7 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
       .on('broadcast', { event: 'TABLE_ACTIVATED' }, () => {
         if (isCancelled) return
         setSessionRevision((n) => n + 1)
+        requestSync()
       })
       .subscribe((status: string) => {
         // Reconnect reconciliation. Everything broadcast while the socket was
@@ -1036,6 +1074,7 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
 
     return () => {
       isCancelled = true
+      syncOrdersRef.current = null
       if (bc) bc.close()
       if (realtimeDebounce) clearTimeout(realtimeDebounce)
       if (channel) void supabase.removeChannel(channel)
@@ -1047,7 +1086,7 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
         window.removeEventListener('online', onVisibilityOrOnline)
       }
     }
-  }, [tenantId, data?.tenant?.id, canUseRealtime, canReadOrders, addOrUpdateOrder, removeOrder])
+  }, [tenantId, data?.tenant?.id, data?.realtimeTopic, canUseRealtime, canReadOrders, addOrUpdateOrder, removeOrder])
 
   const setTenantId = useCallback((id: string) => {
     setTenantIdState(id)
@@ -1060,6 +1099,7 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
     tenantId,
     setTenantId,
     refresh,
+    syncOrders,
     addOrUpdateOrder,
     removeOrder,
     applySecurity,
@@ -1074,6 +1114,7 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
     tenantId,
     setTenantId,
     refresh,
+    syncOrders,
     addOrUpdateOrder,
     removeOrder,
     applySecurity,

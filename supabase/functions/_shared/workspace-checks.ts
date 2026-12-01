@@ -6,6 +6,7 @@ type WorkspaceCheck = {
   orderSessionIds: (string | null)[];
   orderCount: number;
   allServed: boolean;
+  unservedOrders: { id: string; updatedAt: string }[];
   status: string;
   invoiceNumber: string | null;
   closedAt: string | null;
@@ -32,7 +33,7 @@ export async function readWorkspaceChecks(db: ReturnType<typeof admin>, tenantId
       const paid = c.status === 'PAID';
       checks[c.id] = {
         sessionId: c.session_id, anchorSessionId: c.anchor_session_id, orderSessionIds: [],
-        orderCount: 0, allServed: true, status: c.status, invoiceNumber: c.invoice_number, closedAt: c.closed_at,
+        orderCount: 0, allServed: true, unservedOrders: [], status: c.status, invoiceNumber: c.invoice_number, closedAt: c.closed_at,
         subtotal: paid ? Number(c.subtotal ?? 0) - Number(c.discount ?? 0) : 0,
         tax: paid ? Number(c.tax ?? 0) : 0, serviceCharge: paid ? Number(c.service_charge ?? 0) : 0,
         total: paid ? Number(c.total ?? 0) : 0, paid: paid ? Number(c.paid_total ?? 0) : 0, outstanding: 0,
@@ -42,7 +43,7 @@ export async function readWorkspaceChecks(db: ReturnType<typeof admin>, tenantId
     for (let offset = 0; !ordersDone || !paymentsDone; offset += pageSize) {
       const [orders, payments] = await Promise.all([
         ordersDone ? null : db.from('orders')
-          .select('check_id,table_session_id,status,total,items_total,discount,tax,service_charge')
+          .select('id,check_id,table_session_id,status,updated_at,total,items_total,discount,tax,service_charge')
           .eq('tenant_id', tenantId).in('check_id', batch).not('status', 'in', '(CANCELLED,REJECTED)')
           .order('id').range(offset, offset + pageSize - 1),
         paymentsDone ? null : db.from('check_payments').select('check_id,amount')
@@ -56,7 +57,10 @@ export async function readWorkspaceChecks(db: ReturnType<typeof admin>, tenantId
         const c = checks[o.check_id];
         if (!c) continue;
         if (!c.orderSessionIds.includes(o.table_session_id)) c.orderSessionIds.push(o.table_session_id);
-        c.allServed &&= ['SERVED', 'COMPLETED'].includes(o.status);
+        if (!['SERVED', 'COMPLETED'].includes(o.status)) {
+          c.allServed = false;
+          c.unservedOrders.push({ id: o.id, updatedAt: o.updated_at });
+        }
         if (o.status === 'PENDING_ACTIVATION') continue;
         c.orderCount++;
         if (c.status === 'PAID') continue;

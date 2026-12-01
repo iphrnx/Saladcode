@@ -2,8 +2,9 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { guard } from "../_shared/auth.ts";
 import { hasEffectivePermission } from "../_shared/permissions.ts";
-import { workspaceOrderReadScope } from "../_shared/order-read-scope.ts";
+import { ORDERS_SYNC_REPLAY_MS, workspaceOrderReadScope } from "../_shared/order-read-scope.ts";
 import { readWorkspaceChecks } from "../_shared/workspace-checks.ts";
+import { readWorkspaceDinerNumbers } from "../_shared/workspace-diner-numbers.ts";
 import { securityTopic, staffTopic } from "../_shared/realtime.ts";
 import { admin } from "../_shared/db.ts";
 import { toCamel } from "../_shared/case.ts";
@@ -34,6 +35,9 @@ Deno.serve(async (req: Request) => {
   if (pf) return pf;
 
   try {
+    // The next delta must include writes committed while this snapshot is loading.
+    const snapshotStartedAt = new Date();
+    const serverTime = new Date(snapshotStartedAt.getTime() - ORDERS_SYNC_REPLAY_MS).toISOString();
     if (req.method !== "GET") {
       return json(req, { error: "Method not allowed" }, 405);
     }
@@ -251,6 +255,7 @@ Deno.serve(async (req: Request) => {
       status: string;
       startedAt: string;
       endedAt: string | null;
+      dinerNumber?: number | null;
     }> = {};
     for (const row of (tableSessionsRes as any)?.data ?? []) {
       tableSessions[row.id] = {
@@ -296,7 +301,12 @@ Deno.serve(async (req: Request) => {
       ...(openChecks ?? []).map((c: any) => c.id),
     ])] as string[];
 
-    const checks = await readWorkspaceChecks(db, tenantId, bootstrapCheckIds);
+    const tableIds = [...new Set(Object.values(tableSessions).map(s => s.tableId).filter(Boolean))];
+    const [checks, dinerNumbers] = await Promise.all([
+      readWorkspaceChecks(db, tenantId, bootstrapCheckIds),
+      canSeeOrders ? readWorkspaceDinerNumbers(db, tenantId, tableIds) : {},
+    ]);
+    for (const s of Object.values(tableSessions)) s.dinerNumber = dinerNumbers[s.id] ?? null;
 
 
     // A staff session is identified by `guard()`; fetch the extra staff fields
@@ -355,6 +365,8 @@ Deno.serve(async (req: Request) => {
     const plan = await resolvePlan(tenantId);
 
     return json(req, {
+      serverTime,
+      snapshotStartedAt: snapshotStartedAt.toISOString(),
       tenant,
       subscription: {
         planId: plan.planId,
