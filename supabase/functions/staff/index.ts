@@ -232,19 +232,13 @@ async function authenticateStaff(tenantId: string, employeeId: string, pin: stri
   // Record the client the session was created from so the owner's Security
   // dashboard can show staff sessions with browser / OS / device / IP, like
   // owner sessions (migration 0055).
-  const { data: session, error: sessionErr } = await db
-    .from("staff_sessions")
-    .insert({
-      tenant_id: tenantId,
-      staff_id: staff.id,
-      token: randomBytes(32).toString("hex"),
-      user_agent: req.headers.get("user-agent") || null,
-      ip: clientIp(req),
-    })
-    .select("token")
-    .single();
-
-  if (sessionErr || !session?.token) {
+  const { data: sessionToken, error: sessionErr } = await db.rpc("issue_staff_pin_session", {
+    p_tenant: tenantId, p_staff: staff.id, p_hash: staff.pin_hash, p_salt: staff.pin_salt,
+    p_token: randomBytes(32).toString("hex"), p_user_agent: req.headers.get("user-agent") || null,
+    p_ip: clientIp(req),
+  });
+  if (!sessionErr && !sessionToken) return { ok: false, error: "Staff session could not be started. Sign in again." };
+  if (sessionErr || typeof sessionToken !== "string") {
     console.error("staff_sessions insert failed:", sessionErr);
     return {
       ok: false,
@@ -262,7 +256,7 @@ async function authenticateStaff(tenantId: string, employeeId: string, pin: stri
 
   await publishSecuritySignal(tenantId);
 
-  return { ok: true, staff, token: session.token };
+  return { ok: true, staff, token: sessionToken };
 }
 
 // ---------------------------------------------------------------------------

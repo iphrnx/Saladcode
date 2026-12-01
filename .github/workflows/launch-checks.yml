@@ -29,6 +29,7 @@ jobs:
           for suite in pr16-findings-offline table-activation-offline granular-rbac-offline realtime-privacy-offline order-queue-offline invoices-offline emails-offline analytics-range-offline independent-diner-sessions-offline; do
             ./node_modules/.bin/tsx "scripts/test-${suite}.mts" || exit 1
           done
+          ./node_modules/.bin/tsx scripts/test-owner-session-liveness.mts
       - run: npm run build
   orders-browser:
     # Use the runner's sandboxed Chrome, without Ubuntu 24's additional userns restrictions.
@@ -66,10 +67,13 @@ jobs:
       - run: npm ci
       - name: Pull pinned local database images
         run: |
-          docker pull public.ecr.aws/supabase/postgres:17.11.0.018
-          docker pull public.ecr.aws/supabase/gotrue:v2.198.0
-          docker pull public.ecr.aws/supabase/storage-api:v1.98.0
-          docker pull public.ecr.aws/supabase/postgrest:v14.18
+          for image in postgres:17.11.0.018 gotrue:v2.198.0 storage-api:v1.98.0 postgrest:v14.18; do
+            for attempt in 1 2 3; do
+              if docker pull "public.ecr.aws/supabase/$image"; then break; fi
+              if [[ "$attempt" == 3 ]]; then exit 1; fi
+              sleep "$((attempt * 20))"
+            done
+          done
       - name: Rehearse migrations and verify Cash, UPI and Card retries
         env:
           TEST_ENDED_CHECK_RETRY: '1'
