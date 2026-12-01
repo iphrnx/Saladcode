@@ -216,22 +216,8 @@ async function authenticateStaff(tenantId: string, employeeId: string, pin: stri
     };
   }
 
-  const { error: resetErr } = await db.rpc("record_staff_login_attempt", {
-    p_tenant: tenantId,
-    p_staff_id: staff.id,
-    p_success: true,
-  });
-
-  if (resetErr) {
-    await db
-      .from("staff")
-      .update({ failed_attempts: 0, locked_until: null, last_login: new Date().toISOString() })
-      .eq("id", staff.id);
-  }
-
-  // Record the client the session was created from so the owner's Security
-  // dashboard can show staff sessions with browser / OS / device / IP, like
-  // owner sessions (migration 0055).
+  // The database rechecks the current PIN and lockout under the staff row
+  // lock before it issues a session and records a successful login together.
   const { data: sessionToken, error: sessionErr } = await db.rpc("issue_staff_pin_session", {
     p_tenant: tenantId, p_staff: staff.id, p_hash: staff.pin_hash, p_salt: staff.pin_salt,
     p_token: randomBytes(32).toString("hex"), p_user_agent: req.headers.get("user-agent") || null,

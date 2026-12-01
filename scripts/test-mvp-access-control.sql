@@ -11,6 +11,10 @@ declare
   account uuid := gen_random_uuid();
   active_session uuid := gen_random_uuid();
   other_tenant uuid := gen_random_uuid();
+  prior_login timestamptz := '2026-01-01 00:00:00+00';
+  expired_lock timestamptz := now() - interval '1 minute';
+  new_lock timestamptz;
+  issued_token text;
 begin
   foreach target in array array['public.subscription_audit_logs'::regclass,'public.super_admin_audit_logs'::regclass] loop
     foreach db_role in array array['anon','authenticated','service_role'] loop
@@ -53,11 +57,40 @@ begin
     or not exists (select 1 from public.staff_sessions where staff_id=other_employee) then
     raise exception 'PIN rotation must revoke only the intended staff sessions';
   end if;
+  execute 'set local role service_role';
+  update public.staff set failed_attempts=4, locked_until=expired_lock, last_login=prior_login where id=employee;
   if public.issue_staff_pin_session(tenant,employee,'old-hash','old-salt','mvp-stale-session',null,null) is not null
     or public.issue_staff_pin_session(other_tenant,employee,'new-hash','new-salt','mvp-other-tenant-session',null,null) is not null
-    or public.issue_staff_pin_session(tenant,employee,'new-hash','new-salt','mvp-new-session',null,null) is distinct from 'mvp-new-session' then
-    raise exception 'Session issuance did not revalidate the verified credential version';
+    or exists (select 1 from public.staff_sessions where staff_id=employee)
+    or not exists (select 1 from public.staff where id=employee and failed_attempts=4
+      and locked_until=expired_lock and last_login=prior_login) then
+    raise exception 'Rejected stale or foreign credential did not preserve login state';
   end if;
+
+  -- A failed attempt can lock the row after the Edge handler has read the PIN.
+  perform public.record_staff_login_attempt(tenant,employee,false,5,15);
+  select locked_until into new_lock from public.staff where id=employee;
+  if new_lock is null or new_lock <= clock_timestamp() then
+    raise exception 'Failed attempt did not establish a new lock';
+  end if;
+  if public.issue_staff_pin_session(tenant,employee,'new-hash','new-salt','mvp-locked-session',null,null) is not null
+    or exists (select 1 from public.staff_sessions where staff_id=employee)
+    or not exists (select 1 from public.staff where id=employee and failed_attempts=5
+      and locked_until=new_lock and last_login=prior_login) then
+    raise exception 'Rejected locked login did not preserve login state';
+  end if;
+
+  update public.staff set locked_until=expired_lock where id=employee;
+  -- Observe the effects in a separate statement from the function call.
+  issued_token := public.issue_staff_pin_session(tenant,employee,'new-hash','new-salt','mvp-new-session',null,null);
+  if issued_token is distinct from 'mvp-new-session'
+    or not exists (select 1 from public.staff_sessions where tenant_id=tenant and staff_id=employee and token='mvp-new-session')
+    or not exists (select 1 from public.staff where id=employee and failed_attempts=0
+      and locked_until is null and last_login >= transaction_timestamp()) then
+    raise exception 'Successful login did not issue a session and update login state together';
+  end if;
+  execute 'reset role';
+  raise notice 'PASS stale PIN and newly locked login leave state unchanged; valid login updates state and issues a session';
 
   insert into auth.users (id,email) values (account,'mvp-security-fixture@example.invalid');
   insert into auth.sessions (id,user_id) values (active_session,account);
