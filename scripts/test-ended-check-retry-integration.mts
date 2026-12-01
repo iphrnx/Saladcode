@@ -9,6 +9,7 @@ import { build } from 'esbuild'
 import { createClient } from '@supabase/supabase-js'
 import { createEndedCheckAttempt, sendEndedCheckPayment } from '../src/lib/ended-check-payment'
 import { readWorkspaceChecks } from '../supabase/functions/_shared/workspace-checks'
+import { readWorkspaceDinerNumbers } from '../supabase/functions/_shared/workspace-diner-numbers'
 import { sittingBillAmounts } from '../src/lib/sitting-bill'
 
 const container = process.argv[2]
@@ -91,6 +92,10 @@ const { sequence: _sequence, ...siblingBefore } = snapshot(sibling.check)
 // Exercise the active-check handoff using the production read projection and
 // Bill handler against real PostgREST, ledger and settlement RPCs.
 const active = newCheck(false, 110, 5)
+sql(`update public.table_sessions set created_at=now()-interval '10 days' where id='${sibling.session}';
+  update public.table_sessions set created_at=now()-interval '9 days' where id='${active.session}'`)
+assert.deepEqual(await readWorkspaceDinerNumbers(db, tenant, [table]), { [sibling.session]: 1, [active.session]: 2 })
+assert.deepEqual(await readWorkspaceDinerNumbers(db, otherTenant, [table]), {})
 let ordersRoute!: typeof route
 const orderBundle = await build({ entryPoints: ['supabase/functions/orders/index.ts'], bundle: true, write: false, plugins: [fixturePlugin] })
 runInNewContext(orderBundle.outputFiles[0].text, {
@@ -117,15 +122,23 @@ assert.deepEqual(sittingBillAmounts(activeBefore, active.session, [{ total: 110 
   { sharedBill: false, isSettledCheck: false, total: 210, paid: 35, due: 175 })
 assert.deepEqual(await readWorkspaceChecks(db, otherTenant, [active.check]), {})
 assert.equal((await pay()).status, 409)
+let previousVersion = Date.parse(sql(`select updated_at from public.orders where id='${secondOrder}'`));
 for (const status of ['PREPARING', 'READY', 'SERVED']) {
   const moved = await ordersRoute(new Request(`${rest}/functions/v1/orders/${secondOrder}`, {
     method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ status }),
   }))
   assert.ok(moved.ok, await moved.clone().text())
-  assert.equal((await moved.json()).status, status)
-  const sync = await ordersRoute(new Request(`${rest}/functions/v1/orders/sync`))
+  const order = await moved.json()
+  assert.equal(order.status, status)
+  assert.ok(Date.parse(order.updatedAt) > previousVersion)
+  const sync = await ordersRoute(new Request(`${rest}/functions/v1/orders/sync?since=${encodeURIComponent(new Date(previousVersion).toISOString())}`))
   assert.ok(sync.ok, await sync.clone().text())
-  assert.equal((await sync.json()).checks[active.check].allServed, status === 'SERVED')
+  const delta = await sync.json()
+  assert.equal(delta.orders.find((o: {id: string}) => o.id === secondOrder).status, status)
+  assert.equal(delta.checks[active.check].allServed, status === 'SERVED')
+  assert.equal(delta.checks[active.check].unservedOrders.length, status === 'SERVED' ? 0 : 1)
+  assert.equal(delta.tableSessions[active.session].dinerNumber, 2)
+  previousVersion = Date.parse(order.updatedAt)
 }
 const due = await (await bill()).json()
 assert.equal(due.totals.outstanding, activeBefore.outstanding)
@@ -143,6 +156,13 @@ const paidSummary = (await readWorkspaceChecks(db, tenant, [active.check]))[acti
 assert.equal(paidSummary.outstanding, 0)
 assert.equal(paidSummary.paid, 210)
 assert.equal(snapshot(sibling.check).session, 'ACTIVE')
+const stillNumbered = await readWorkspaceDinerNumbers(db, tenant, [table]);
+assert.equal(stillNumbered[sibling.session], 1)
+assert.equal(stillNumbered[active.session], 2)
+const newcomer = newCheck(false, 23)
+assert.equal((await readWorkspaceDinerNumbers(db, tenant, [table]))[newcomer.session], 3)
+// Keep subsequent pre-existing fixtures and their invoice/sibling assertions unchanged.
+sql(`update public.table_sessions set status='ENDED',ended_at=now() where id='${newcomer.session}'`)
 console.log('PASS active check: real Orders transitions and sync, authoritative partial balance, served/permission gates, cash settlement and independent sibling')
 
 if (process.env.TEST_ACTIVE_CHECK_ONLY === '1') process.exit(0)

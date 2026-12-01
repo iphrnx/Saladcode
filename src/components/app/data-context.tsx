@@ -209,6 +209,7 @@ export interface CheckSummary {
   anchorSessionId?: string | null
   orderCount: number
   allServed?: boolean
+  unservedOrders?: { id: string; updatedAt: string }[]
   orderSessionIds?: Array<string | null>
   /** Before tax: item prices less discount, as the server sums them. */
   subtotal?: number
@@ -236,6 +237,7 @@ export interface TableSitting {
   status: string
   startedAt: string
   endedAt: string | null
+  dinerNumber?: number | null
 }
 
 export interface SubscriptionState {
@@ -425,6 +427,7 @@ interface AppContextValue {
   tenantId: string | null
   setTenantId: (id: string) => void
   refresh: () => Promise<any>
+  syncOrders: () => void
   addOrUpdateOrder: (order: Order, notify?: boolean, opts?: { force?: boolean }) => void
   removeOrder: (orderId: string) => void
   /**
@@ -486,6 +489,8 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
   const [checks, setChecks] = useState<Record<string, CheckSummary>>({})
   /** The sittings themselves, keyed by session id — start, status, end. */
   const [tableSessions, setTableSessions] = useState<Record<string, TableSitting>>({})
+  const syncOrdersRef = useRef<(() => void) | null>(null)
+  const syncOrders = useCallback(() => syncOrdersRef.current?.(), [])
 
   const updateCheck = useCallback((checkId: string, patch: Partial<CheckSummary>) => {
     if (!checkId) return
@@ -756,9 +761,13 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
     if (!activeTenantId || !canUseRealtime) return
 
     let bc: BroadcastChannel | null = null
-    let pollTimer: NodeJS.Timeout | null = null
     let realtimeDebounce: NodeJS.Timeout | null = null
     let isCancelled = false
+    const requestSync = () => {
+      if (isCancelled) return
+      if (realtimeDebounce) clearTimeout(realtimeDebounce)
+      realtimeDebounce = setTimeout(runDeltaSync, 150)
+    }
 
     // 1. Cross-Tab Broadcast Channel (instantaneous local sync)
     try {
@@ -768,7 +777,7 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
           if (!event.data || isCancelled) return
           if (event.data.tenantId && event.data.tenantId !== activeTenantId) return
           if (event.data.type === 'ORDER_CREATED' || event.data.type === 'ORDER_UPDATED') {
-            addOrUpdateOrder(event.data.order, event.data.type === 'ORDER_CREATED')
+            requestSync()
           } else if (event.data.type === 'ORDER_DELETED' && event.data.order?.id) {
             removeOrder(event.data.order.id)
           } else if (event.data.type === 'CHECK_UPDATED' || event.data.type === 'SESSION_ENDED' || event.data.type === 'SESSION_UPDATED' || event.data.type === 'CHECK_SETTLED') {
@@ -805,17 +814,20 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
     // 3. Adaptive Periodic Delta Sync with Request Deduplication & Visibility Awareness
     let isRealtimeHealthy = false
     let syncTimer: NodeJS.Timeout | null = null
-    const recentBroadcastOrderIds = new Map<string, number>()
+    let syncQueued = false
+    syncOrdersRef.current = requestSync
 
     const runDeltaSync = async () => {
-      if (isCancelled || !canReadOrders || isSyncingRef.current) return
+      if (isCancelled || !canReadOrders) return
       if (typeof document !== 'undefined' && document.hidden) return
+      if (isSyncingRef.current) { syncQueued = true; return }
       isSyncingRef.current = true
       try {
         const since = lastSyncTimeRef.current
         const res = await edgeFetch(`/api/orders/sync?tenantId=${encodeURIComponent(activeTenantId)}&since=${encodeURIComponent(since)}`)
-        if (res.ok) {
+        if (res.ok && !isCancelled) {
           const json = await res.json()
+          if (isCancelled) return
           if (json.orders && Array.isArray(json.orders)) {
             for (const ord of json.orders) {
               addOrUpdateOrder(ord, true)
@@ -838,6 +850,8 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
                   p.orderCount !== cur.orderCount ||
                   p.sessionId !== cur.sessionId || p.anchorSessionId !== cur.anchorSessionId ||
                   p.allServed !== cur.allServed || p.subtotal !== cur.subtotal ||
+                  p.unservedOrders?.length !== cur.unservedOrders?.length ||
+                  p.unservedOrders?.some((o, i) => o.id !== cur.unservedOrders?.[i]?.id || o.updatedAt !== cur.unservedOrders?.[i]?.updatedAt) ||
                   p.tax !== cur.tax || p.serviceCharge !== cur.serviceCharge ||
                   (p.orderSessionIds === undefined) !== (cur.orderSessionIds === undefined) ||
                   p.orderSessionIds?.length !== cur.orderSessionIds?.length ||
@@ -858,7 +872,7 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
               for (const [k, v] of Object.entries(json.tableSessions)) {
                 const p = prev[k]
                 const cur = v as any
-                if (!p || p.status !== cur.status || p.endedAt !== cur.endedAt || p.tableId !== cur.tableId) {
+                if (!p || p.status !== cur.status || p.endedAt !== cur.endedAt || p.tableId !== cur.tableId || p.dinerNumber !== cur.dinerNumber) {
                   changed = true
                   break
                 }
@@ -886,6 +900,7 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
         // ignore network hiccups
       } finally {
         isSyncingRef.current = false
+        if (syncQueued && !isCancelled) { syncQueued = false; requestSync() }
       }
     }
 
@@ -925,40 +940,12 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
             removeOrder(payload.old.id)
             return
           }
-          // If the order was already authoritatively applied via instant broadcast within the last 2s,
-          // skip triggering a duplicate delta sync run for this CDC event.
-          const changedId = payload?.new?.id
-          if (changedId && recentBroadcastOrderIds.has(changedId)) {
-            const ts = recentBroadcastOrderIds.get(changedId)!
-            if (Date.now() - ts < 2500) {
-              return
-            }
-          }
-          if (realtimeDebounce) clearTimeout(realtimeDebounce)
-          realtimeDebounce = setTimeout(runDeltaSync, 150)
+          requestSync()
         }
       )
-      // Instant realtime broadcast events from Edge Functions (ORDER_UPDATED, ORDER_CREATED, ORDER_DELETED)
-      .on('broadcast', { event: 'ORDER_UPDATED' }, (msg: any) => {
-        if (isCancelled) return
-        const ord = msg?.payload?.order
-        if (ord?.id) {
-          recentBroadcastOrderIds.set(ord.id, Date.now())
-          addOrUpdateOrder(ord)
-        } else {
-          void runDeltaSync()
-        }
-      })
-      .on('broadcast', { event: 'ORDER_CREATED' }, (msg: any) => {
-        if (isCancelled) return
-        const ord = msg?.payload?.order
-        if (ord?.id) {
-          recentBroadcastOrderIds.set(ord.id, Date.now())
-          addOrUpdateOrder(ord, true)
-        } else {
-          void runDeltaSync()
-        }
-      })
+      // Broadcasts are signals, not complete rows (e.g. no KOT metadata).
+      .on('broadcast', { event: 'ORDER_UPDATED' }, requestSync)
+      .on('broadcast', { event: 'ORDER_CREATED' }, requestSync)
       .on('broadcast', { event: 'ORDER_DELETED' }, (msg: any) => {
         if (isCancelled) return
         const ordId = msg?.payload?.order?.id
@@ -991,6 +978,7 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
       .on('broadcast', { event: 'ACTIVATION_REQUESTED' }, (msg: any) => {
         if (isCancelled) return
         setSessionRevision((n) => n + 1)
+        requestSync()
         // Optional by design: a browser that has never been interacted with
         // cannot play audio, and this is a nudge, not a requirement.
         if (typeof window !== 'undefined' && isSoundAlertsEnabled()) {
@@ -1003,6 +991,7 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
       .on('broadcast', { event: 'TABLE_ACTIVATED' }, () => {
         if (isCancelled) return
         setSessionRevision((n) => n + 1)
+        requestSync()
       })
       .subscribe((status: string) => {
         // Reconnect reconciliation. Everything broadcast while the socket was
@@ -1036,6 +1025,7 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
 
     return () => {
       isCancelled = true
+      syncOrdersRef.current = null
       if (bc) bc.close()
       if (realtimeDebounce) clearTimeout(realtimeDebounce)
       if (channel) void supabase.removeChannel(channel)
@@ -1047,7 +1037,7 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
         window.removeEventListener('online', onVisibilityOrOnline)
       }
     }
-  }, [tenantId, data?.tenant?.id, canUseRealtime, canReadOrders, addOrUpdateOrder, removeOrder])
+  }, [tenantId, data?.tenant?.id, data?.realtimeTopic, canUseRealtime, canReadOrders, addOrUpdateOrder, removeOrder])
 
   const setTenantId = useCallback((id: string) => {
     setTenantIdState(id)
@@ -1060,6 +1050,7 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
     tenantId,
     setTenantId,
     refresh,
+    syncOrders,
     addOrUpdateOrder,
     removeOrder,
     applySecurity,
@@ -1074,6 +1065,7 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
     tenantId,
     setTenantId,
     refresh,
+    syncOrders,
     addOrUpdateOrder,
     removeOrder,
     applySecurity,

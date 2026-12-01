@@ -30,6 +30,7 @@ if (inline) {
 }
 export const tableSessions = Object.fromEntries(cases.map((id,i) => [id+'-session',{ tableId:'table', status:i===0?'ACTIVE':'ENDED', startedAt:'2026-11-29T06:2'+i+':00Z', endedAt:i===0?null:'2026-11-29T06:40:00Z' }]));
 export const checks = Object.fromEntries(orders.map((o,i) => [o.checkId,{ status:i===1||i===3?'PAID':'OPEN', invoiceNumber:i===1||i===3?'INV-'+o.orderNumber:null, total:i===2?0:o.total, paid:i===1||i===3?o.total:0, outstanding:i===0?o.total:0, subtotal:i===2?0:1050, tax:i===2?0:52.5, serviceCharge:i===2?0:21, orderCount:i===2?0:1, orderSessionIds:i===2?[]:[o.tableSessionId] }]));
+if (responsive) Object.assign(checks['active-check'],{sessionId:'active-session',anchorSessionId:'active-session',allServed:true,unservedOrders:[]});
 const permissions=['orders.view','orders.create','orders.cancel','payments.refund','orders.complete','payments.collect'];
 const refresh=async()=>{};
 const menuItems=[{id:'ice',name:'Ice Cream',available:true,price:100,rating:0,reviewCount:0}];
@@ -41,19 +42,29 @@ const updateCheck=(id,patch)=>{
   Object.assign(checks[id],patch); rows=[...rows]; listeners.forEach(listener=>listener());
 };
 const syncCheckout=state=>{
-  if(state.second) tableSessions['paid-session'].status='ACTIVE';
+  if(state.second) {
+    tableSessions['paid-session'].status='ACTIVE';
+    tableSessions['active-session'].dinerNumber=1;
+    tableSessions['paid-session'].dinerNumber=2;
+  }
+  if(state.third) {
+    tableSessions['cancelled-session'].status='ACTIVE';
+    tableSessions['cancelled-session'].dinerNumber=3;
+  }
   if(state.closed) {
     tableSessions['active-session'].status='ENDED';tableSessions['active-session'].endedAt='2026-11-29T06:45:00Z';
     orders[0].status='COMPLETED';
     Object.assign(checks['active-check'],{status:'PAID',invoiceNumber:'INV-TEST',paid:1300,outstanding:0});
   }
   if(state.ready) checks['active-check'].allServed=true;
+  if(state.status) rows=rows.map(row=>row.id==='companion'?{...row,status:state.status,updatedAt:'2026-11-29T06:30:01Z'}:row);
   rows=[...rows];listeners.forEach(listener=>listener());
 };
 if(checkout) {
   Object.assign(checks['active-check'],{sessionId:'active-session',anchorSessionId:'active-session',orderCount:2,total:1300,paid:200,outstanding:1100,subtotal:1200,tax:75,serviceCharge:25,allServed:false});
   Object.assign(orders[0],{status:'SERVED',paymentStatus:'PAID'});
-  rows=[...orders,{...orders[0],id:'companion',orderNumber:900}]; // one more served ticket in this same session
+  rows=[...orders,{...orders[0],id:'companion',orderNumber:900,status:'READY',updatedAt:'2026-11-29T06:30:00Z'}];
+  checks['active-check'].unservedOrders=[{id:'companion',updatedAt:'2026-11-29T06:30:00Z'}];
   // The server owns three orders; only two are in this workspace window.
   checks['active-check'].orderCount=3;
   window.checkoutSync=patch=>{
@@ -69,7 +80,7 @@ const addOrUpdateOrder=(row,_notify,opts)=>{
 };
 export const useApp=()=>{
   const current=useSyncExternalStore(subscribe,getRows);
-  return { data:{ orders:current, menuItems, tenant:{ id:'fixture',name:'Fixture Cafe',currencySymbol:'₹' }, tables:[], settings:{timezone:'Asia/Kolkata'}, permissions:inline?(location.search.includes('restricted')?permissions:[...permissions,'orders.prepare','orders.ready','orders.serve']):location.search.includes('restricted')?['orders.view']:permissions }, tableSessions:{...tableSessions}, checks:{...checks}, refresh, addOrUpdateOrder, updateCheck };
+  return { data:{ orders:current, menuItems, tenant:{ id:'fixture',name:'Fixture Cafe',currencySymbol:'₹' }, tables:[], settings:{timezone:'Asia/Kolkata'}, permissions:inline?(location.search.includes('restricted')?permissions:[...permissions,'orders.prepare','orders.ready','orders.serve']):location.search.includes('restricted')?['orders.view']:permissions }, tableSessions:{...tableSessions}, checks:{...checks}, refresh, syncOrders:()=>{}, addOrUpdateOrder, updateCheck };
 };
 export const edgeUrl = path => new URL(path,location.href).href;
 export const useSearchParams = () => new URLSearchParams(location.search);
@@ -284,9 +295,16 @@ try {
     await wait(() => js(`${pay}?.disabled`))
     assert.equal(await text('active','h3'), 'Table 4 · Diner')
     assert.match(await text('active','[aria-label="Bill totals"]'), /₹1,300\.00\s+Due\s+₹1,100\.00/)
-    await js('window.checkoutSync({second:true,ready:true})')
+    const tab = (label: string) => `Array.from(document.querySelectorAll('[data-orders-tabs] button')).find(b=>b.textContent.startsWith(${JSON.stringify(label)}))`
+    await click(tab('Ready'))
+    assert.equal(await js(`${tab('Ready')}.lastElementChild.textContent`), '1')
+    assert.equal(await js(`document.querySelectorAll('[data-session-card]').length`), 1)
+    await click(tab('Served'))
+    assert.equal(await js(`${tab('Served')}.lastElementChild.textContent`), '1')
+    await js('window.checkoutSync({second:true,status:"SERVED"})')
     await wait(() => js(`${pay} && !${pay}.disabled`))
     assert.equal(await text('active','h3'), 'Table 4 · Diner 1')
+    await click(tab('All'))
     assert.equal(await text('paid','h3'), 'Table 4 · Diner 2')
     await cdp('Page.reload')
     await wait(() => js(`${pay} && !${pay}.disabled`))
@@ -306,15 +324,21 @@ try {
     assert.equal(paid.sessionId, 'active-session')
     await cdp('Page.reload')
     await wait(() => js(`document.querySelector('${card}')?.innerText.includes('Order Completed')`))
-    assert.equal(await text('paid','h3'), 'Table 4 · Diner')
+    assert.equal(await text('paid','h3'), 'Table 4 · Diner 2')
+    await js('window.checkoutSync({third:true})')
+    await wait(() => js(`document.querySelector('[data-session-card="cancelled-session"] h3')?.textContent.includes('Diner 3')`))
+    assert.equal(await text('paid','h3'), 'Table 4 · Diner 2')
     console.log('PASS diner ranks, delta/refresh, authoritative due, both payment entry points, named cash settlement and closure')
   } else if (process.env.TEST_INLINE_ORDERS === '1') {
+    const width = Number(process.env.TEST_ORDERS_WIDTH ?? 375)
+    await cdp('Emulation.setDeviceMetricsOverride', { width, height: 812, deviceScaleFactor: 1, mobile: width < 768 })
     const base = `http://127.0.0.1:${addr.port}/?inline`
     await cdp('Page.navigate', { url: base })
     const row = '[data-order-row="active"]'
     const button = (label: string) => textTarget(`${row} button`, label)
     const status = (label: string) => js(`document.querySelector('${row} button[aria-expanded="true"]')?.ariaLabel.endsWith(${JSON.stringify(label)}) && !document.querySelector('[role=dialog]')`)
     await wait(() => status('Pending'))
+    assert.ok(await js(`${button('Start Preparing')}.getBoundingClientRect().height >= ${width < 768 ? 44 : 36}`))
     assert.match(await text('active', '[data-order-row="active"]'), /KOT 1 · Half · No paneer/)
     assert.equal(await js(`document.querySelector('[data-session-card="active-session"] [title="3 Items"]') != null`), true)
     await openMenu()
@@ -328,6 +352,9 @@ try {
     assert.equal(await js('window.fixtureRequests.filter(r=>r.method==="PATCH").length'), 1)
     assert.equal(await status('Pending'), true)
     await js(`window.fixtureRespond('ok')`)
+    await wait(() => js(`!document.querySelector('${row}')`))
+    assert.equal(await js(`Array.from(document.querySelectorAll('[data-orders-tabs] button')).find(b=>b.textContent.startsWith('Pending')).lastElementChild.textContent`), '0')
+    await click(`Array.from(document.querySelectorAll('[data-orders-tabs] button')).find(b=>b.textContent.startsWith('All'))`)
     await wait(() => status('Preparing'))
     await click(button('Mark Ready'))
     await js(`window.fixtureRespond('fail')`)
@@ -343,6 +370,9 @@ try {
     assert.equal(await js(`Boolean(${button('Mark Served')})`), false)
     assert.equal(await js(`window.fixtureRequests.every(r=>r.path==='/api/orders/active')`), true)
     assert.equal(await js(`document.querySelector('[data-order-row="cancelled"] button[aria-controls]').ariaLabel.endsWith('Cancelled')`), true)
+    await click(`Array.from(document.querySelectorAll('[data-orders-tabs] button')).find(b=>b.textContent.startsWith('Cancelled'))`)
+    assert.equal(await js(`document.querySelectorAll('[data-session-card]').length`), 1)
+    assert.equal(await status('Served'), true) // whole mixed-status sitting stays expanded
     await cdp('Page.reload')
     await wait(() => status('Served'))
     assert.match(await text('active', '[data-order-row="active"]'), /KOT 1 · Half · No paneer/)

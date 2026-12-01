@@ -103,7 +103,10 @@ const STATUS_TABS = [
   { key: 'READY', label: 'Ready' },
   { key: 'SERVED', label: 'Served' },
   { key: 'COMPLETED', label: 'Completed' },
+  { key: 'CANCELLED', label: 'Cancelled' },
 ] as const
+
+const filterStatus = (status: string) => status === 'PENDING_ACTIVATION' ? 'PENDING' : status
 
 const TYPE_OPTIONS = [
   { value: 'all', label: 'All Types' },
@@ -226,7 +229,7 @@ function shortDuration(startedAt: string, endedAt: string | null, now: number): 
 
 export function OrdersView() {
   const t = useT()
-  const { data, addOrUpdateOrder, removeOrder, checks, tableSessions, refresh, updateCheck } = useApp()
+  const { data, addOrUpdateOrder, removeOrder, checks, tableSessions, refresh, syncOrders, updateCheck } = useApp()
   /**
    * Dish photos, by menu item id.
    *
@@ -244,7 +247,6 @@ export function OrdersView() {
   }, [data?.menuItems])
   const { handleAction } = useAccessDenied()
   const [statusFilter, setStatusFilter] = useState<string>('all')
-  const [transitionedSittings, setTransitionedSittings] = useState<string[]>([])
   const [typeFilter, setTypeFilter] = useState<string>('all')
   const [search, setSearch] = useState('')
   const [payOrder, setPayOrder] = useState<Order | null>(null)
@@ -520,20 +522,10 @@ export function OrdersView() {
       })
     }
 
-    // Rank the table's actual active sessions, not its visible/filtered orders.
-    const byTable = new Map<string, Array<{ id: string; startedAt: string }>>()
-    for (const [id, session] of Object.entries(tableSessions)) {
-      if (session.status !== 'ACTIVE' || !session.tableId) continue
-      const siblings = byTable.get(session.tableId) ?? []
-      siblings.push({ id, startedAt: session.startedAt })
-      byTable.set(session.tableId, siblings)
+    for (const s of out) if (s.orderType === 'DINE_IN' && s.sessionId) {
+      const n = tableSessions[s.sessionId]?.dinerNumber
+      s.sessionLabel = n ? `Diner ${n}` : 'Diner'
     }
-    const labels = new Map<string, string>()
-    for (const siblings of byTable.values()) {
-      siblings.sort((a, b) => Date.parse(a.startedAt) - Date.parse(b.startedAt) || a.id.localeCompare(b.id))
-      siblings.forEach(({ id }, i) => labels.set(id, siblings.length === 1 ? 'Diner' : `Diner ${i + 1}`))
-    }
-    for (const s of out) if (s.orderType === 'DINE_IN' && s.sessionId) s.sessionLabel = labels.get(s.sessionId) ?? 'Diner'
 
     return out
   }, [orders, checks, tableSessions, data?.tables])
@@ -543,7 +535,14 @@ export function OrdersView() {
     const check = checks[s.checkId]
     const visible = checkServing.get(s.checkId)
     if (visible && !visible.allServed) return false
-    return Boolean(check && (check.allServed ?? (visible?.orderCount === check.orderCount)))
+    if (check?.allServed === true) return true
+    // A confirmed newer row may clear a known blocker before the next delta.
+    // Unseen orders and unversioned/legacy summaries cannot be overridden.
+    return Boolean(check?.unservedOrders?.length && check.unservedOrders.every(blocker => {
+      const order = s.orders.find(o => o.id === blocker.id && o.checkId === s.checkId)
+      return order && ['SERVED', 'COMPLETED'].includes(order.status) &&
+        Date.parse(order.updatedAt ?? '') > Date.parse(blocker.updatedAt)
+    }))
   }
   const paymentEligibility = (s: Sitting) => getSittingPaymentEligibility(s, {
     check: s.checkId ? checks[s.checkId] : undefined,
@@ -617,20 +616,11 @@ export function OrdersView() {
    * rows do not add up to the total it quotes from the server, which is the
    * one thing this page must never do.
    */
-  const filtered = useMemo(() => {
+  const matchingSittings = useMemo(() => {
     const q = search.trim().toLowerCase()
     return sittings
       .filter((s) => {
         if (typeFilter !== 'all' && s.orderType !== typeFilter) return false
-        if (
-          statusFilter !== 'all' &&
-          !transitionedSittings.includes(s.key) &&
-          !s.orders.some(
-            (o) => (o.status === 'PENDING_ACTIVATION' ? 'PENDING' : o.status) === statusFilter,
-          )
-        ) {
-          return false
-        }
         if (
           q &&
           !s.orders.some(
@@ -646,7 +636,9 @@ export function OrdersView() {
       .sort(
         (a, b) => new Date(b.latest.createdAt).getTime() - new Date(a.latest.createdAt).getTime(),
       )
-  }, [sittings, statusFilter, typeFilter, search, transitionedSittings])
+  }, [sittings, typeFilter, search])
+  const matchesSittingStatus = (s: Sitting, status: string) => status === 'all' || s.orders.some(o => filterStatus(o.status) === status)
+  const filtered = matchingSittings.filter(s => matchesSittingStatus(s, statusFilter))
 
   const issuedIds = filtered.filter(s => s.checkId && !s.sharedBill && checks[s.checkId]?.status === 'PAID' && checks[s.checkId]?.invoiceNumber)
     .map(s => s.checkId).join(',')
@@ -739,7 +731,7 @@ export function OrdersView() {
   }
 
   /** Per-ticket filtering, for the kitchen/waiter pass board with KOT separation. */
-  const visibleTickets = useMemo(() => {
+  const matchingTickets = useMemo(() => {
     const q = search.trim().toLowerCase()
     const tickets: KotTicket[] = []
 
@@ -762,8 +754,6 @@ export function OrdersView() {
       }
 
       if (kotMap.size <= 1) {
-        const viewStatus = o.status === 'PENDING_ACTIVATION' ? 'PENDING' : o.status
-        if (statusFilter !== 'all' && viewStatus !== statusFilter) continue
         tickets.push({
           key: o.id,
           order: o,
@@ -780,9 +770,6 @@ export function OrdersView() {
           else if (items.some((i) => i.status === 'READY')) ticketStatus = 'READY'
           else if (items.length > 0 && items.every((i) => i.status === 'SERVED')) ticketStatus = 'SERVED'
 
-          const viewStatus = ticketStatus === 'PENDING_ACTIVATION' ? 'PENDING' : ticketStatus
-          if (statusFilter !== 'all' && viewStatus !== statusFilter) continue
-
           const kotTotal = items.reduce((s, it) => s + it.price * it.quantity, 0)
           tickets.push({
             key: `${o.id}-kot-${kot}`,
@@ -798,7 +785,9 @@ export function OrdersView() {
     }
 
     return tickets.sort((a, b) => new Date(b.order.createdAt).getTime() - new Date(a.order.createdAt).getTime())
-  }, [orders, statusFilter, typeFilter, search])
+  }, [orders, typeFilter, search])
+  const matchesTicketStatus = (ticket: KotTicket, status: string) => status === 'all' || filterStatus(ticket.status ?? ticket.order.status) === status
+  const visibleTickets = matchingTickets.filter(ticket => matchesTicketStatus(ticket, statusFilter))
 
   // (scrollRef is the whole-view scroll container, declared above)
   if (!data || !tenant) return <p role="status" className="px-4 py-6 text-sm text-muted-foreground">Loading orders…</p>
@@ -886,7 +875,7 @@ export function OrdersView() {
     busyRef.current = busyKey
     setBusy(busyKey)
     const retrySettlement = order.status === 'COMPLETED' && status === 'COMPLETED' && !method && !kotNumber
-    const confirmFirst = !kotNumber && !method && ['PREPARING', 'READY', 'SERVED'].includes(status)
+    const confirmFirst = !method && ['PREPARING', 'READY', 'SERVED'].includes(status)
     // Optimistic: the card moves now and the button stops spinning as soon as
     // the server confirms — not after a whole-app reload, which is what the
     // old `await refresh()` made the cashier watch. The payment fields ride
@@ -929,6 +918,7 @@ export function OrdersView() {
       const confirmed = await res.json()
       // The authoritative row replaces the optimistic one.
       addOrUpdateOrder(confirmed, false, { force: !confirmFirst })
+      if (confirmFirst) syncOrders()
       if (detailOrderId === order.id) {
         setFallbackDetailOrder(confirmed)
       }
@@ -951,6 +941,7 @@ export function OrdersView() {
           })
           if (fresh.ok) addOrUpdateOrder(await fresh.json())
         } catch { /* Realtime/delta sync will reconcile on reconnect. */ }
+        syncOrders()
       } else {
         addOrUpdateOrder(order, false, { force: true })
         if (detailOrderId === order.id) setFallbackDetailOrder(order)
@@ -1021,17 +1012,14 @@ export function OrdersView() {
           >
             {STATUS_TABS.map((tab) => {
               const active = statusFilter === tab.key
-              const count =
-                tab.key === 'all'
-                  ? orders.length
-                  : orders.filter(
-                    (o) => (o.status === 'PENDING_ACTIVATION' ? 'PENDING' : o.status) === tab.key,
-                  ).length
+              const count = sittingBoard
+                ? matchingSittings.filter(s => matchesSittingStatus(s, tab.key)).length
+                : matchingTickets.filter(ticket => matchesTicketStatus(ticket, tab.key)).length
               return (
                 <button
                   key={tab.key}
                   data-active={active}
-                  onClick={() => { setStatusFilter(tab.key); setTransitionedSittings([]) }}
+                  onClick={() => setStatusFilter(tab.key)}
                   className={cn(
                     'flex shrink-0 items-center rounded-full border border-border/70 py-1.5 font-semibold whitespace-nowrap transition-colors md:px-3.5 md:text-xs',
                     sittingBoard ? 'gap-0.5 px-1.5 text-[11px] sm:gap-1 sm:px-2' : 'gap-1.5 px-3 text-[11.5px]',
@@ -1140,11 +1128,7 @@ export function OrdersView() {
                 onWorkOrder={(order) => {
                   if (order.status === 'PENDING_ACTIVATION') return openOrderDetail(order)
                   const next = actionForStatus(order.status)?.nextStatus
-                  if (next && next !== 'COMPLETED' && !busyRef.current) {
-                    // Do not unmount the card the moment its action changes its status.
-                    if (statusFilter !== 'all') setTransitionedSittings(prev => prev.includes(sitting.key) ? prev : [...prev, sitting.key])
-                    void updateStatus(order, next)
-                  }
+                  if (next && next !== 'COMPLETED') void updateStatus(order, next)
                 }}
                 orderActionBusy={Boolean(busy)}
                 canWorkOrder={(order) => order.status === 'PENDING_ACTIVATION' ? canAcceptHeld :
@@ -1830,8 +1814,6 @@ function getSittingPaymentEligibility(
   const checkStatus = check?.status?.toUpperCase()
   const isVoidedCheck = checkStatus === 'VOID' || checkStatus === 'VOIDED' || checkStatus === 'CANCELLED'
   const isSettledCheck = checkStatus === 'PAID' || Boolean(check?.invoiceNumber)
-  const isEndedUnsettledCheck =
-    !active && Boolean(sitting.checkId) && (checkStatus === 'UNSETTLED' || checkStatus === 'OPEN')
   const paidOff = sitting.paidOff || isSettledCheck
   const unservedInSession = sitting.orders.some((o) =>
     ['PENDING_ACTIVATION', 'PENDING', 'PREPARING', 'READY'].includes(o.status),
@@ -1840,16 +1822,14 @@ function getSittingPaymentEligibility(
   const hasTarget = sitting.sessionId || sitting.checkId
     ? Boolean(sitting.sessionId && sitting.checkId && check)
     : sitting.latest.status !== 'COMPLETED'
-  // A funded but not yet issued active check can still use the till's existing finalize path.
-  const hasBalanceOrNeedsFinalization = sitting.due !== null && (sitting.due > 0 ||
-    (active && Boolean(sitting.checkId) && sitting.due === 0 && sitting.total > 0))
+  const hasBalance = sitting.due !== null && sitting.due > 0
   const eligible =
-    ((active && sitting.sessionStatus === 'ACTIVE') || isEndedUnsettledCheck) &&
+    active && sitting.sessionStatus === 'ACTIVE' &&
     hasPayPerm &&
     allSessionOrdersServed &&
     !paidOff && !sitting.sharedBill &&
     !isVoidedCheck &&
-    hasBill && hasBalanceOrNeedsFinalization &&
+    hasBill && hasBalance &&
     (!sitting.checkId || checkStatus === 'OPEN' || checkStatus === 'UNSETTLED') &&
     hasTarget
 
@@ -1863,7 +1843,7 @@ function getSittingPaymentEligibility(
           ? 'This bill is paid'
           : sitting.sharedBill
             ? 'This bill could not be verified for this diner'
-          : awaiting || !hasBalanceOrNeedsFinalization
+          : awaiting || !hasBalance
             ? 'No bill yet'
             : undefined
 
@@ -2572,7 +2552,7 @@ function SittingCard({
               'h-auto min-h-11 min-w-0 gap-1 rounded-xl px-2.5 py-1.5 text-center text-xs font-bold leading-tight whitespace-normal transition-colors motion-reduce:transition-none',
               !active && 'col-span-full @[21rem]/session:col-span-1',
               canPay
-                ? 'border border-emerald-700 bg-emerald-700 text-white hover:bg-emerald-800 cursor-pointer'
+                ? 'border border-orange-700 bg-orange-700 text-white hover:bg-orange-800 cursor-pointer'
                 : active
                   ? 'border border-border bg-muted text-muted-foreground dark:border-white/15 dark:bg-secondary shadow-none disabled:opacity-100 disabled:cursor-not-allowed'
                   : 'border border-border bg-card text-foreground hover:bg-secondary cursor-pointer shadow-xs',
@@ -2881,7 +2861,11 @@ function OrderRow({
               </p>
             )}
             {onWork && <div className="flex items-center justify-end border-t border-border/50">
-              <Button type="button" variant="outline" size="sm" className="min-h-11 max-w-full" disabled={workBusy} onClick={onWork}>{order.status === 'PENDING_ACTIVATION' ? 'Review order' : t(actionForStatus(order.status)?.label ?? 'orders.title')}</Button>
+              <Button type="button" variant="ghost" size="sm" className="min-h-11 max-w-full px-1.5 py-0 hover:bg-transparent md:min-h-9" disabled={workBusy} onClick={onWork}>
+                <span className="rounded-md border border-primary/30 bg-primary/8 px-2.5 py-1 text-xs font-semibold text-orange-800 dark:text-orange-200">
+                  {order.status === 'PENDING_ACTIVATION' ? 'Review order' : t(actionForStatus(order.status)?.label ?? 'orders.title')}
+                </span>
+              </Button>
             </div>}
           </div>
         </div>

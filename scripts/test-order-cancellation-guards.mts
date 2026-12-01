@@ -55,7 +55,8 @@ check(
 
 check(
   "order-detail-drawer expands forward step to full width when cancellation is disabled",
-  drawerSrc.includes("!canCancelThisOrder && 'w-full flex-none'")
+  drawerSrc.includes("cn('grid w-full gap-2', canCancelThisOrder ? 'grid-cols-2' : 'grid-cols-1')") &&
+    drawerSrc.includes("'flex h-11 w-full min-w-0 items-center justify-center gap-1.5")
 );
 
 // 2. Audit Frontend: orders.tsx

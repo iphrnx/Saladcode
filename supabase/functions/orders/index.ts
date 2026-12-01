@@ -6,6 +6,7 @@ import { evaluatePromo, normalizePromoCode, normalizePromoType } from "../_share
 import { hasEffectivePermission, ORDER_STATUS_KEYS } from "../_shared/permissions.ts";
 import { workspaceOrderReadScope } from "../_shared/order-read-scope.ts";
 import { readWorkspaceChecks } from "../_shared/workspace-checks.ts";
+import { readWorkspaceDinerNumbers } from "../_shared/workspace-diner-numbers.ts";
 import { body, json, preflight, subPath } from "../_shared/http.ts";
 import { resolveOrderUnitPrice } from "../_shared/portions.ts";
 import { orderEvent, publishToDiner, publishToStaff } from "../_shared/realtime.ts";
@@ -1673,7 +1674,7 @@ async function update(req: Request, id: string | null): Promise<Response> {
   // `let` because accepting a table re-reads this row inside the request.
   let { data: current, error: currentError } = await db
     .from("orders")
-    .select("id, status, payment_status, payment_method, table_session_id")
+    .select("id, status, updated_at, payment_status, payment_method, table_session_id")
     .eq("id", id)
     .eq("tenant_id", g.session.tenantId) // tenant scoping — see header
     .maybeSingle();
@@ -1986,6 +1987,11 @@ async function update(req: Request, id: string | null): Promise<Response> {
   // writes are deliberately NOT status-gated — payment and fulfillment are
   // independent facts.
   const statusGuarded = data.status !== undefined;
+  if (statusGuarded) {
+    // Every successful transition must advance the version used by PATCH,
+    // Broadcast, and the delta cursor, even within the same millisecond.
+    data.updated_at = new Date(Math.max(Date.now(), (Date.parse(current.updated_at ?? '') || 0) + 1)).toISOString();
+  }
   let query = db
     .from("orders")
     .update(data)
@@ -2371,6 +2377,7 @@ async function sync(req: Request): Promise<Response> {
 
   const url = new URL(req.url);
   const since = url.searchParams.get("since");
+  const serverTime = new Date().toISOString();
   const db = admin();
 
   // Incremental poll: orders changed after `since`.
@@ -2384,7 +2391,7 @@ async function sync(req: Request): Promise<Response> {
   if (since) {
     const sinceDate = new Date(since);
     if (!isNaN(sinceDate.getTime())) {
-      changedQuery = changedQuery.gt("updated_at", sinceDate.toISOString());
+      changedQuery = changedQuery.gte("updated_at", sinceDate.toISOString());
     }
   }
 
@@ -2413,7 +2420,7 @@ async function sync(req: Request): Promise<Response> {
       .from("table_sessions")
       .select("id, table_id, status, created_at, ended_at")
       .eq("tenant_id", tenantId)
-      .or(`status.eq.ACTIVE,created_at.gte.${recentSittings}`),
+      .or(`status.eq.ACTIVE,created_at.gte.${recentSittings},ended_at.gte.${recentSittings}`),
   ]);
 
   // If the aggregate fails, fail the poll: the client keeps the last summary it
@@ -2435,6 +2442,7 @@ async function sync(req: Request): Promise<Response> {
     status: string;
     startedAt: string;
     endedAt: string | null;
+    dinerNumber?: number | null;
   }> = {};
   for (const row of sittingRows ?? []) {
     tableSessions[row.id] = {
@@ -2451,8 +2459,10 @@ async function sync(req: Request): Promise<Response> {
     (changedOrders ?? []).map((o: any) => o.table_session_id).filter((id: string | null) => Boolean(id) && !tableSessions[id!])
   )] as string[];
 
-  const [checks, missingSessionsResult] = await Promise.all([
+  const activeTableIds = [...new Set(Object.values(tableSessions).filter(s => s.status === 'ACTIVE' && s.tableId).map(s => s.tableId))];
+  const [checks, dinerNumbers, missingSessionsResult] = await Promise.all([
     readWorkspaceChecks(db, tenantId, checkIds),
+    readWorkspaceDinerNumbers(db, tenantId, activeTableIds),
     missingSessionIds.length
       ? db.from("table_sessions").select("id, table_id, status, created_at, ended_at").eq("tenant_id", tenantId).in("id", missingSessionIds)
       : Promise.resolve({ data: [], error: null }),
@@ -2468,6 +2478,7 @@ async function sync(req: Request): Promise<Response> {
       endedAt: row.ended_at ?? null,
     };
   }
+  for (const s of Object.values(tableSessions)) s.dinerNumber = dinerNumbers[s.id] ?? null;
 
   const summary = (summaryRow ?? {}) as { revenue?: number; ordersToday?: number; activeOrders?: number };
   const revenue = Number(summary.revenue ?? 0);
@@ -2483,6 +2494,6 @@ async function sync(req: Request): Promise<Response> {
       ordersToday,
       activeOrders,
     } } : {}),
-    serverTime: new Date().toISOString(),
+    serverTime,
   });
 }
