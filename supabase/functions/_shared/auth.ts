@@ -35,15 +35,25 @@ export type GuardResult =
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-/** The `session_id` claim of a Supabase access token, without verifying it —
- * `ownerSession()` only calls this after `auth.getUser()` has verified the
- * token itself. Used to badge the caller's own session on the Security page. */
+/** Read the session claim only after GoTrue has verified the access token. */
 function jwtSessionId(jwt: string): string | null {
   try {
     const payload = JSON.parse(
       atob(jwt.split(".")[1].replace(/-/g, "+").replace(/_/g, "/")),
     );
-    return typeof payload.session_id === "string" ? payload.session_id : null;
+    return typeof payload.session_id === "string" && UUID_RE.test(payload.session_id) ? payload.session_id : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Call only after GoTrue verifies the bearer and returns the authenticated user. */
+export async function liveAuthSession(jwt: string, userId: string): Promise<string | null> {
+  const id = jwtSessionId(jwt);
+  if (!id) return null;
+  try {
+    const { data, error } = await admin().rpc("is_live_auth_session", { p_user: userId, p_session: id });
+    return !error && data === true ? id : null;
   } catch {
     return null;
   }
@@ -130,7 +140,9 @@ async function ownerSession(req: Request): Promise<Session | null> {
     if (error || !authData?.user) return null;
     const profile = (profileResult.data ?? null) as Record<string, any> | null;
 
-    if (!profile?.tenant_id || profile.active === false) return null;
+    if (!profile?.tenant_id || profile.id !== authData.user.id || profile.active === false) return null;
+    const sessionId = await liveAuthSession(jwt, authData.user.id);
+    if (!sessionId) return null;
 
     const rel: unknown = (profile as Record<string, unknown>).role_row;
     const role = (Array.isArray(rel) ? rel[0] : rel) as
@@ -150,7 +162,7 @@ async function ownerSession(req: Request): Promise<Session | null> {
       kind: "owner",
       tenantId: profile.tenant_id,
       subjectId: profile.id,
-      sessionId: jwtSessionId(jwt),
+      sessionId,
       name: profile.name,
       email: profile.email,
       roleName: role?.name ?? profile.role ?? "Owner",

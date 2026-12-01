@@ -2,7 +2,7 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { createClient } from "jsr:@supabase/supabase-js@2";
 import { admin, asUser } from "../_shared/db.ts";
-import { guard, staffSession } from "../_shared/auth.ts";
+import { guard, liveAuthSession, staffSession } from "../_shared/auth.ts";
 import { DEFAULT_ROLES } from "../_shared/permissions.ts";
 import { MENU_THEME_KEY, normaliseMenuTheme } from "../_shared/menu-theme.ts";
 import { appOrigin, body, json, preflight, subPath } from "../_shared/http.ts";
@@ -402,7 +402,7 @@ async function me(req: Request): Promise<Response> {
     if (!jwt) return json(req, { authenticated: false }, 401);
 
     const { data: authData, error: authError } = await asUser(jwt).auth.getUser(jwt);
-    if (authError || !authData?.user) {
+    if (authError || !authData?.user || !(await liveAuthSession(jwt, authData.user.id))) {
       return json(req, { authenticated: false }, 401);
     }
     const user = authData.user;

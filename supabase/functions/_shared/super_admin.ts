@@ -1,5 +1,6 @@
 import { json } from "./http.ts";
 import { admin } from "./db.ts";
+import { liveAuthSession } from "./auth.ts";
 
 /**
  * superGuard
@@ -36,7 +37,7 @@ export async function superGuard(req: Request) {
 
   // Verify the token before trusting anything it claims.
   const { data: userData, error: userError } = await db.auth.getUser(jwt);
-  if (userError || !userData?.user) {
+  if (userError || !userData?.user || !(await liveAuthSession(jwt, userData.user.id))) {
     return {
       ok: false,
       response: json(req, { error: "Invalid or expired session" }, 401),
