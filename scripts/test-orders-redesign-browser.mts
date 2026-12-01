@@ -10,28 +10,93 @@ import postcss from 'postcss'
 import tailwind from '@tailwindcss/postcss'
 
 const fixture = `
+import {useSyncExternalStore} from 'react';
 const cases = ['active','paid','cancelled','refunded'];
 const responsive = location.search.includes('responsive');
+const inline = location.search.includes('inline');
+const checkout = location.search.includes('checkout');
 const orders = cases.map((key, index) => ({ id:key, orderNumber:746+index, orderType:'DINE_IN', tableSessionId:key+'-session', checkId:key+'-check', tableId:'table', table:{ name:'Table 4', area:'Main Hall', seats:4 }, itemsTotal:1050, discount:0, tax:52.5, serviceCharge:21, total:1123.5, paymentMethod:'CASH', paymentStatus:index===1 || index===3 ? 'PAID' : 'UNPAID', status:['READY','COMPLETED','CANCELLED','COMPLETED'][index], createdAt:'2026-11-29T06:25:00Z', items:['Half','Full','Quarter'].map((portion, i) => ({id:key+i,name:'Matar Paneer',price:350,quantity:1,portion,status:index===2?'CANCELLED':'SERVED'})) }));
 if (responsive) {
   orders[0].status = 'SERVED';
   orders[0].items[0].name = 'Slow cooked extra long Matar Paneer with peppers';
   orders[2].status = 'PENDING_ACTIVATION';
 }
-export const tableSessions = Object.fromEntries(cases.map((id,i) => [id+'-session',{ status:i===0?'ACTIVE':'ENDED', startedAt:'2026-11-29T06:20:00Z', endedAt:i===0?null:'2026-11-29T06:40:00Z' }]));
+if (inline) {
+  Object.assign(orders[0],JSON.parse(sessionStorage.getItem('inline-order')||'{"status":"PENDING"}'));
+  Object.assign(orders[0].items[0],{kotNumber:1,notes:'No paneer',quantity:2});
+  Object.assign(orders[0].items[1],{kotNumber:4,status:'CANCELLED',quantity:3});
+  Object.assign(orders[0].items[2],{kotNumber:4,quantity:1});
+  orders[2].tableSessionId='active-session';
+}
+export const tableSessions = Object.fromEntries(cases.map((id,i) => [id+'-session',{ tableId:'table', status:i===0?'ACTIVE':'ENDED', startedAt:'2026-11-29T06:2'+i+':00Z', endedAt:i===0?null:'2026-11-29T06:40:00Z' }]));
 export const checks = Object.fromEntries(orders.map((o,i) => [o.checkId,{ status:i===1||i===3?'PAID':'OPEN', invoiceNumber:i===1||i===3?'INV-'+o.orderNumber:null, total:i===2?0:o.total, paid:i===1||i===3?o.total:0, outstanding:i===0?o.total:0, subtotal:i===2?0:1050, tax:i===2?0:52.5, serviceCharge:i===2?0:21, orderCount:i===2?0:1, orderSessionIds:i===2?[]:[o.tableSessionId] }]));
 const permissions=['orders.view','orders.create','orders.cancel','payments.refund','orders.complete','payments.collect'];
 const refresh=async()=>{};
-const addOrUpdateOrder=()=>{};
 const menuItems=[{id:'ice',name:'Ice Cream',available:true,price:100,rating:0,reviewCount:0}];
-export const useApp=()=>({ data:{ orders, menuItems, tenant:{ id:'fixture',name:'Fixture Cafe',currencySymbol:'₹' }, tables:[], settings:{timezone:'Asia/Kolkata'}, permissions:location.search.includes('restricted')?['orders.view']:permissions }, tableSessions, checks, refresh, addOrUpdateOrder });
+let rows=orders;
+const listeners=new Set();
+const subscribe=listener=>{listeners.add(listener);return ()=>listeners.delete(listener);};
+const getRows=()=>rows;
+const updateCheck=(id,patch)=>{
+  Object.assign(checks[id],patch); rows=[...rows]; listeners.forEach(listener=>listener());
+};
+const syncCheckout=state=>{
+  if(state.second) tableSessions['paid-session'].status='ACTIVE';
+  if(state.closed) {
+    tableSessions['active-session'].status='ENDED';tableSessions['active-session'].endedAt='2026-11-29T06:45:00Z';
+    orders[0].status='COMPLETED';
+    Object.assign(checks['active-check'],{status:'PAID',invoiceNumber:'INV-TEST',paid:1300,outstanding:0});
+  }
+  if(state.ready) checks['active-check'].allServed=true;
+  rows=[...rows];listeners.forEach(listener=>listener());
+};
+if(checkout) {
+  Object.assign(checks['active-check'],{sessionId:'active-session',anchorSessionId:'active-session',orderCount:2,total:1300,paid:200,outstanding:1100,subtotal:1200,tax:75,serviceCharge:25,allServed:false});
+  Object.assign(orders[0],{status:'SERVED',paymentStatus:'PAID'});
+  rows=[...orders,{...orders[0],id:'companion',orderNumber:900}]; // one more served ticket in this same session
+  // The server owns three orders; only two are in this workspace window.
+  checks['active-check'].orderCount=3;
+  window.checkoutSync=patch=>{
+    const state={...JSON.parse(sessionStorage.getItem('checkout-state')||'{}'),...patch};
+    sessionStorage.setItem('checkout-state',JSON.stringify(state));syncCheckout(state);
+  };
+  syncCheckout(JSON.parse(sessionStorage.getItem('checkout-state')||'{}'));
+}
+const addOrUpdateOrder=(row,_notify,opts)=>{
+  if(!inline)return;
+  rows=rows.map(o=>o.id===row.id&&(opts?.force||!o.updatedAt||row.updatedAt>o.updatedAt)?row:o);
+  listeners.forEach(listener=>listener());
+};
+export const useApp=()=>{
+  const current=useSyncExternalStore(subscribe,getRows);
+  return { data:{ orders:current, menuItems, tenant:{ id:'fixture',name:'Fixture Cafe',currencySymbol:'₹' }, tables:[], settings:{timezone:'Asia/Kolkata'}, permissions:inline?(location.search.includes('restricted')?permissions:[...permissions,'orders.prepare','orders.ready','orders.serve']):location.search.includes('restricted')?['orders.view']:permissions }, tableSessions:{...tableSessions}, checks:{...checks}, refresh, addOrUpdateOrder, updateCheck };
+};
 export const edgeUrl = path => new URL(path,location.href).href;
 export const useSearchParams = () => new URLSearchParams(location.search);
 window.fixtureRequests=[];
 export const edgeFetch = async (path, options) => {
   const url=new URL(path,location.href); const checkId=url.searchParams.get('checkId');
+  if (inline && url.pathname==='/api/orders/active') {
+    const read=()=>({...orders[0],...JSON.parse(sessionStorage.getItem('inline-order')||'{}')});
+    if (options?.method!=='PATCH') {window.fixtureRequests.push({path:url.pathname,method:'GET'});return Response.json(read());}
+    const body=JSON.parse(options.body);window.fixtureRequests.push({path:url.pathname,method:'PATCH',body});
+    const behavior=await new Promise(resolve=>{window.fixtureRespond=resolve;});
+    if(behavior==='fail') return Response.json({error:'Fixture rejected order update'},{status:503});
+    const fresh={...read(),status:body.status,updatedAt:new Date().toISOString()};
+    sessionStorage.setItem('inline-order',JSON.stringify(fresh));
+    if(behavior==='conflict') return Response.json({error:'Order already moved'},{status:409});
+    if(behavior==='concurrent') {
+      const newer={...fresh,status:'SERVED',updatedAt:new Date(Date.now()+1000).toISOString()};
+      sessionStorage.setItem('inline-order',JSON.stringify(newer));addOrUpdateOrder(newer);
+    }
+    return Response.json(fresh);
+  }
   if (options?.method === 'POST') {
     const body=JSON.parse(options.body); window.fixtureRequests.push({path:url.pathname,body});
+    if(checkout && url.pathname==='/api/bill/settle-cash') {
+      window.checkoutSync({closed:true});
+      return Response.json({ok:true,checkId:'active-check',invoiceNumber:'INV-TEST',closedAt:'2026-11-29T06:45:00Z',subtotal:1200,discount:0,tax:75,cgst:37.5,sgst:37.5,serviceCharge:25,roundOff:0,total:1300,paid:1300,orderCount:3,paymentMethod:'CASH'});
+    }
     if (url.pathname === '/api/orders') return Response.json({...orders[0],id:'new-order',orderNumber:820,status:'PENDING'});
     if (url.pathname === '/api/orders/active/cancel') return Response.json({order:{...orders[0],status:'CANCELLED'}});
     if (url.pathname === '/api/bill/refund') {
@@ -49,11 +114,11 @@ export const edgeFetch = async (path, options) => {
   const order=orders.find(o=>o.checkId===checkId);
   const restaurant={name:'Fixture Cafe',address:'Fixture Lane',currencySymbol:'₹',gstin:'FIXTURE-GSTIN',fssai:'FIXTURE-FSSAI'};
   if (url.searchParams.get('format') === 'document') return Response.json({restaurant,billNumber:c.invoiceNumber,invoiceNumber:c.invoiceNumber,invoiceDate:'2026-11-29T06:40:00Z',orderNumber:order.orderNumber,orderType:order.orderType,table:order.table,items:order.items.map(i=>({...i,unitPrice:i.price,total:i.price})),subtotal:1050,taxableAmount:1050,discount:0,taxBreakup:{cgstRate:2.5,sgstRate:2.5,cgstAmount:26.25,sgstAmount:26.25,totalTax:52.5},serviceCharge:21,grandTotal:1123.5,paymentStatus:'PAID',paymentMethod:'CASH',terms:['Thank you!'],refund});
-  return Response.json({checkId,status:c.status,invoiceNumber:c.invoiceNumber,invoiceDate:'2026-11-29T06:40:00Z',closedAt:'2026-11-29T06:40:00Z', refund, totals:{...c,discount:0},payments:[{status:'SUCCEEDED',amount:1123.5,method:'CASH',createdAt:'2026-11-29T06:40:00Z'}]});
+  return Response.json({checkId,status:c.status,invoiceNumber:c.invoiceNumber,invoiceDate:'2026-11-29T06:40:00Z',closedAt:'2026-11-29T06:40:00Z', refund, totals:{...c,discount:0},orders:[order],payments:[{status:'SUCCEEDED',amount:checkout&&checkId==='active-check'?c.paid:1123.5,method:'CASH',createdAt:'2026-11-29T06:40:00Z'}]});
 };`
-const bundled = await build({ stdin: { contents: `import {createRoot} from 'react-dom/client';import {OrdersView} from './src/components/views/orders';createRoot(document.getElementById('root')).render(<OrdersView />)`, loader: 'tsx', resolveDir: process.cwd() }, bundle: true, jsx: 'automatic', write: false, define: { 'process.env': '{}' }, plugins: [{ name: 'local-fixtures', setup(plugin) {
+const bundled = await build({ stdin: { contents: `import {createRoot} from 'react-dom/client';import {Toaster} from 'sonner';import {OrdersView} from './src/components/views/orders';createRoot(document.getElementById('root')).render(<><OrdersView />{location.search.includes('inline') && <Toaster />}</>)`, loader: 'tsx', resolveDir: process.cwd() }, bundle: true, jsx: 'automatic', write: false, define: { 'process.env': '{}' }, plugins: [{ name: 'local-fixtures', setup(plugin) {
   plugin.onResolve({ filter: /^(?:@\/(?:components\/app\/data-context|lib\/edge)|next\/navigation)$/ }, () => ({ path: 'fixture', namespace: 'test' }))
-  plugin.onLoad({ filter: /^fixture$/, namespace: 'test' }, () => ({ contents: fixture }))
+  plugin.onLoad({ filter: /^fixture$/, namespace: 'test' }, () => ({ contents: fixture, resolveDir: process.cwd() }))
 } }] })
 const css = await postcss([tailwind({ base: process.cwd() })]).process(await readFile('src/app/globals.css', 'utf8'), { from: 'src/app/globals.css' })
 let fixtureRefund: { key: string; value: object; confirmed: boolean } | null = null
@@ -138,13 +203,16 @@ try {
         };
         const bothThemes=el=>{const light=contrast(el);document.documentElement.classList.add('dark');const dark=contrast(el);document.documentElement.classList.remove('dark');return Math.min(light,dark)};
         const initial={hidden, accessibleTime:preservedTime, payEnabled:!pay.disabled, payHeight:pay.clientHeight,
-          payContrast:bothThemes(pay), detailsContrast:contrast(details), moreContrast:contrast(more),
+          payContrast:bothThemes(pay), duplicateDetails:Boolean(details), moreContrast:contrast(more),
+          columns:[...a.querySelector('dl[aria-label="Bill totals"]').children].map(e=>e.getBoundingClientRect().width),
           dueContrast:contrast(a.querySelectorAll('dl[aria-label="Bill totals"] dd')[1])};
         more.click(); return initial;
       })()`)
       assert.deepEqual([result.hidden,result.accessibleTime,result.payEnabled], [1,true,true], `checkout/expansion at ${width}`)
       assert.ok(result.payHeight >= 42, `checkout touch target at ${width}`)
-      for (const key of ['payContrast','detailsContrast','moreContrast','dueContrast']) assert.ok(result[key] >= 4.5, `${key} at ${width}: ${result[key]}`)
+      assert.equal(result.duplicateDetails, false)
+      assert.ok(Math.max(...result.columns)-Math.min(...result.columns)<1, `equal bill columns at ${width}`)
+      for (const key of ['payContrast','moreContrast','dueContrast']) assert.ok(result[key] >= 4.5, `${key} at ${width}: ${result[key]}`)
       await wait(() => js(`document.querySelector('[data-order-row="active"]').innerText.includes('Show fewer items')`))
       await js(`document.querySelector('[data-order-row="active"] button[aria-controls]').click()`)
       await wait(() => js(`document.querySelector('[data-order-row="active"] button[aria-expanded="false"]') != null`))
@@ -165,7 +233,7 @@ try {
       })()`)
       assert.deepEqual([layout.overflow,layout.layoutFits,layout.longStatus,layout.stats,layout.thumbnails,layout.clamp,layout.sections,layout.manualEnd], [false,true,true,4,true,'2',4,false], `rendered geometry at ${width}`)
       assert.ok(layout.preview >= 90, `item preview at ${width}: ${layout.preview}px`)
-      assert.equal(new Set(layout.labels).size, 4, `same-table sibling names at ${width}`)
+      assert.ok(layout.labels.every((label: string) => label === 'Table 4 · Diner'), `no technical diner suffix at ${width}`)
       assert.ok(layout.labels.every((label: string) => label.includes('Table 4') && label.includes('Diner')), `same-table titles at ${width}`)
     }
     console.log('PASS Chromium: seven widths; rendered bill/checkout contrast, long status, time, item overflow, distinct sibling sessions and no manual End Session')
@@ -208,6 +276,94 @@ try {
     for (const type of ['keyDown', 'keyUp']) await cdp('Input.dispatchKeyEvent', { type, key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
     await wait(() => js(`!document.querySelector('[role=dialog]')`))
   }
+  if (process.env.TEST_ORDERS_CHECKOUT === '1') {
+    const url = `http://127.0.0.1:${addr.port}/?checkout`
+    const card = '[data-session-card="active-session"]'
+    const pay = textTarget(`${card} button`, 'Complete & Pay')
+    await cdp('Page.navigate', { url })
+    await wait(() => js(`${pay}?.disabled`))
+    assert.equal(await text('active','h3'), 'Table 4 · Diner')
+    assert.match(await text('active','[aria-label="Bill totals"]'), /₹1,300\.00\s+Due\s+₹1,100\.00/)
+    await js('window.checkoutSync({second:true,ready:true})')
+    await wait(() => js(`${pay} && !${pay}.disabled`))
+    assert.equal(await text('active','h3'), 'Table 4 · Diner 1')
+    assert.equal(await text('paid','h3'), 'Table 4 · Diner 2')
+    await cdp('Page.reload')
+    await wait(() => js(`${pay} && !${pay}.disabled`))
+    assert.equal(await text('active','h3'), 'Table 4 · Diner 1')
+    assert.equal(await text('paid','h3'), 'Table 4 · Diner 2')
+    assert.deepEqual(await openMenu(), [['View Order Details',false],['Add Items',false],['View Bill',true],['Print Receipt',true],['Cancel Order',true],['Issue Refund',true]])
+    await click(textTarget('[role=menuitem]', 'View Order Details'))
+    await inDialog('₹1,100.00')
+    await click(textTarget('[role=dialog] button','Go to Payment'))
+    await inDialog('₹1,100.00')
+    await click(textTarget('[role=dialog] button','Exact'))
+    await click(`Array.from(document.querySelectorAll('[role=dialog] button')).find(b=>b.textContent.trim().startsWith('Confirm Payment'))`)
+    await inDialog('Payment Successful')
+    assert.equal(await js(`window.fixtureRequests.filter(r=>r.path==='/api/bill/settle-cash').length`), 1)
+    const paid = await js(`window.fixtureRequests.find(r=>r.path==='/api/bill/settle-cash').body`)
+    assert.equal(paid.checkId, 'active-check')
+    assert.equal(paid.sessionId, 'active-session')
+    await cdp('Page.reload')
+    await wait(() => js(`document.querySelector('${card}')?.innerText.includes('Order Completed')`))
+    assert.equal(await text('paid','h3'), 'Table 4 · Diner')
+    console.log('PASS diner ranks, delta/refresh, authoritative due, both payment entry points, named cash settlement and closure')
+  } else if (process.env.TEST_INLINE_ORDERS === '1') {
+    const base = `http://127.0.0.1:${addr.port}/?inline`
+    await cdp('Page.navigate', { url: base })
+    const row = '[data-order-row="active"]'
+    const button = (label: string) => textTarget(`${row} button`, label)
+    const status = (label: string) => js(`document.querySelector('${row} button[aria-expanded="true"]')?.ariaLabel.endsWith(${JSON.stringify(label)}) && !document.querySelector('[role=dialog]')`)
+    await wait(() => status('Pending'))
+    assert.match(await text('active', '[data-order-row="active"]'), /KOT 1 · Half · No paneer/)
+    assert.equal(await js(`document.querySelector('[data-session-card="active-session"] [title="3 Items"]') != null`), true)
+    await openMenu()
+    await click(textTarget('[role=menuitem]', 'View Order Details'))
+    await inDialog('1 Orders / 3 Items')
+    await closeDialog()
+    await click(`Array.from(document.querySelectorAll('[data-orders-tabs] button')).find(b=>b.textContent.startsWith('Pending'))`)
+    await click(button('Start Preparing'))
+    await wait(() => js(`${button('Start Preparing')}?.disabled`))
+    await js(`${button('Start Preparing')}.click()`)
+    assert.equal(await js('window.fixtureRequests.filter(r=>r.method==="PATCH").length'), 1)
+    assert.equal(await status('Pending'), true)
+    await js(`window.fixtureRespond('ok')`)
+    await wait(() => status('Preparing'))
+    await click(button('Mark Ready'))
+    await js(`window.fixtureRespond('fail')`)
+    await wait(() => js(`${button('Mark Ready')} && !${button('Mark Ready')}.disabled && window.fixtureRequests.some(r=>r.method==='GET')`))
+    await wait(() => js(`document.querySelector('[data-sonner-toaster]')?.innerText.includes('your change to the order was not saved')`))
+    assert.equal(await status('Preparing'), true)
+    await click(button('Mark Ready'))
+    await js(`window.fixtureRespond('ok')`)
+    await wait(() => status('Ready'))
+    await click(button('Mark Served'))
+    await js(`window.fixtureRespond('ok')`)
+    await wait(() => status('Served'))
+    assert.equal(await js(`Boolean(${button('Mark Served')})`), false)
+    assert.equal(await js(`window.fixtureRequests.every(r=>r.path==='/api/orders/active')`), true)
+    assert.equal(await js(`document.querySelector('[data-order-row="cancelled"] button[aria-controls]').ariaLabel.endsWith('Cancelled')`), true)
+    await cdp('Page.reload')
+    await wait(() => status('Served'))
+    assert.match(await text('active', '[data-order-row="active"]'), /KOT 1 · Half · No paneer/)
+    await js(`sessionStorage.setItem('inline-order','{"status":"PREPARING"}')`)
+    await cdp('Page.reload')
+    await wait(() => status('Preparing'))
+    await click(button('Mark Ready'))
+    await js(`window.fixtureRespond('conflict')`)
+    await wait(() => status('Ready'))
+    await js(`sessionStorage.setItem('inline-order','{"status":"PREPARING"}')`)
+    await cdp('Page.reload')
+    await wait(() => status('Preparing'))
+    await click(button('Mark Ready'))
+    await js(`window.fixtureRespond('concurrent')`)
+    await wait(() => status('Served'))
+    await js(`sessionStorage.setItem('inline-order','{"status":"PENDING"}')`)
+    await cdp('Page.navigate', {url:base+'&restricted'})
+    await wait(() => status('Pending'))
+    assert.equal(await js(`Boolean(${button('Start Preparing')})`), false)
+    console.log('PASS inline order flow, same-order-only writes, permissions, duplicate taps, failure, conflict readback, out-of-order confirmation, KOT refresh, counts and details')
+  } else {
   assert.deepEqual(await openMenu(), [['View Order Details',false],['Add Items',false],['View Bill',true],['Print Receipt',true],['Cancel Order',false],['Issue Refund',true]])
   await click(textTarget('[role=menuitem]', 'View Order Details'))
   await inDialog('Billing Summary')
@@ -303,6 +459,7 @@ try {
   assert.equal(await js('document.documentElement.scrollWidth <= innerWidth'), true)
   assert.deepEqual(await openMenu('refunded'), [['View Order Details',false],['Add Items',true],['View Bill',false],['Print Receipt',false],['Cancel Order',true],['Issue Refund',true]])
   console.log('PASS Chromium 375px and 1280px: four states, permission and menu gates, read-only details, named Add Items and cancellation, invoice receipt preview, confirmed refund, no page overflow')
+  }
   }
 } finally {
   ws?.close(); chrome.kill(); server.close(); await rm(profile, { recursive: true, force: true }).catch(() => {})

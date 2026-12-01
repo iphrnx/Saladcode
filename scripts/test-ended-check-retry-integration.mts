@@ -8,6 +8,8 @@ import { runInNewContext } from 'node:vm'
 import { build } from 'esbuild'
 import { createClient } from '@supabase/supabase-js'
 import { createEndedCheckAttempt, sendEndedCheckPayment } from '../src/lib/ended-check-payment'
+import { readWorkspaceChecks } from '../supabase/functions/_shared/workspace-checks'
+import { sittingBillAmounts } from '../src/lib/sitting-bill'
 
 const container = process.argv[2]
 assert.match(container ?? '', /^saladcode-launch-(fresh|upgrade)-\d+-db$/)
@@ -42,18 +44,19 @@ const stubs: Record<string, string> = {
   runtime: '',
   'db.ts': 'export const admin = () => fixture.db',
   'auth.ts': 'export const guard = (_req, opts) => fixture.guard(opts); export const tableSession = () => null;',
-  'realtime.ts': 'export const publishToStaff = () => {}; export const publishToDiner = () => {};',
+  'realtime.ts': 'export const publishToStaff = () => {}; export const publishToDiner = () => {}; export const orderEvent = order => order;',
 }
+const fixturePlugin = { name: 'edge-test-transport', setup(b: import('esbuild').PluginBuild) {
+  b.onResolve({ filter: /^jsr:/ }, () => ({ path: 'runtime', namespace: 'fixture' }))
+  b.onResolve({ filter: /(?:^\.\.\/_shared\/|^\.\/)(auth|db|realtime)\.ts$/ }, a => ({ path: a.path.split('/').at(-1)!, namespace: 'fixture' }))
+  b.onLoad({ filter: /.*/, namespace: 'fixture' }, a => ({ contents: stubs[a.path] }))
+} }
 const baseline = process.env.BILL_BASELINE_REF
 const source = baseline ? execFileSync('git', ['show', `${baseline}:supabase/functions/bill/index.ts`], { encoding: 'utf8' }) : undefined
 const bundle = await build({
   ...(source ? { stdin: { contents: source, resolveDir: `${process.cwd()}/supabase/functions/bill`, loader: 'ts' as const } }
     : { entryPoints: ['supabase/functions/bill/index.ts'] }),
-  bundle: true, write: false, plugins: [{ name: 'bill-test-transport', setup(b) {
-    b.onResolve({ filter: /^jsr:/ }, () => ({ path: 'runtime', namespace: 'fixture' }))
-    b.onResolve({ filter: /^\.\.\/_shared\/(auth|db|realtime)\.ts$/ }, a => ({ path: a.path.split('/').at(-1)!, namespace: 'fixture' }))
-    b.onLoad({ filter: /.*/, namespace: 'fixture' }, a => ({ contents: stubs[a.path] }))
-  } }],
+  bundle: true, write: false, plugins: [fixturePlugin],
 })
 runInNewContext(bundle.outputFiles[0].text, {
   URL, Request, Response, Headers, console,
@@ -84,6 +87,65 @@ sql(`insert into public.tenants (id,name,slug) values ('${tenant}','Retry Cafe',
   insert into public.tables (id,tenant_id,name,qr_token) values ('${table}','${tenant}','Fixture table','retry-fixture');`)
 const sibling = newCheck(false, 77)
 const { sequence: _sequence, ...siblingBefore } = snapshot(sibling.check)
+
+// Exercise the active-check handoff using the production read projection and
+// Bill handler against real PostgREST, ledger and settlement RPCs.
+const active = newCheck(false, 110, 5)
+let ordersRoute!: typeof route
+const orderBundle = await build({ entryPoints: ['supabase/functions/orders/index.ts'], bundle: true, write: false, plugins: [fixturePlugin] })
+runInNewContext(orderBundle.outputFiles[0].text, {
+  URL, Request, Response, Headers, console,
+  Deno: { serve: (handler: typeof route) => { ordersRoute = handler }, env: { get: () => undefined } },
+  fixture: { db, guard: () => ({ ok: true, session: { tenantId: tenant, kind: 'staff', subjectId: null,
+    permissions: ['orders.view', 'orders.prepare', 'orders.ready', 'orders.serve'] } }) },
+})
+const secondOrder = randomUUID()
+sql(`insert into public.orders (id,tenant_id,table_id,table_session_id,check_id,status,items_total,discount,tax,service_charge,total)
+  values ('${secondOrder}','${tenant}','${table}','${active.session}','${active.check}','PENDING',100,15,5,10,100);
+  insert into public.check_payments(tenant_id,check_id,amount,method,idempotency_key)
+    values ('${tenant}','${active.check}',35,'CASH','existing-partial-fixture')`)
+const activeQs = new URLSearchParams({ checkId: active.check, sessionId: active.session })
+const bill = () => call(`/api/bill/check?${activeQs}`, {})
+const pay = () => call('/api/bill/settle-cash', { method: 'POST', body: JSON.stringify({ ...Object.fromEntries(activeQs), idempotencyKey: 'active-cash-fixture' }) })
+const checksBefore = await readWorkspaceChecks(db, tenant, [active.check, sibling.check]);
+const activeBefore = checksBefore[active.check]
+assert.equal(activeBefore.sessionId, active.session)
+assert.deepEqual(activeBefore.orderSessionIds, [active.session])
+assert.equal(activeBefore.orderCount, 2)
+assert.equal(activeBefore.allServed, false)
+assert.deepEqual(sittingBillAmounts(activeBefore, active.session, [{ total: 110 }]),
+  { sharedBill: false, isSettledCheck: false, total: 210, paid: 35, due: 175 })
+assert.deepEqual(await readWorkspaceChecks(db, otherTenant, [active.check]), {})
+assert.equal((await pay()).status, 409)
+for (const status of ['PREPARING', 'READY', 'SERVED']) {
+  const moved = await ordersRoute(new Request(`${rest}/functions/v1/orders/${secondOrder}`, {
+    method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ status }),
+  }))
+  assert.ok(moved.ok, await moved.clone().text())
+  assert.equal((await moved.json()).status, status)
+  const sync = await ordersRoute(new Request(`${rest}/functions/v1/orders/sync`))
+  assert.ok(sync.ok, await sync.clone().text())
+  assert.equal((await sync.json()).checks[active.check].allServed, status === 'SERVED')
+}
+const due = await (await bill()).json()
+assert.equal(due.totals.outstanding, activeBefore.outstanding)
+assert.equal(due.totals.total, activeBefore.total)
+permitted = false
+assert.equal((await pay()).status, 403)
+permitted = true
+const paidActive = await pay(); assert.ok(paidActive.ok, await paidActive.clone().text())
+const activeAfter = snapshot(active.check)
+assert.equal(activeAfter.session, 'ENDED')
+assert.equal(activeAfter.status, 'PAID')
+assert.ok(activeAfter.invoice)
+assert.equal(activeAfter.ledger.filter((p: { amount: number }) => p.amount === 175).length, 1)
+const paidSummary = (await readWorkspaceChecks(db, tenant, [active.check]))[active.check]
+assert.equal(paidSummary.outstanding, 0)
+assert.equal(paidSummary.paid, 210)
+assert.equal(snapshot(sibling.check).session, 'ACTIVE')
+console.log('PASS active check: real Orders transitions and sync, authoritative partial balance, served/permission gates, cash settlement and independent sibling')
+
+if (process.env.TEST_ACTIVE_CHECK_ONLY === '1') process.exit(0)
 
 for (const method of ['CASH', 'UPI', 'CARD'] as const) {
   for (const fault of ['after-commit', 'before-commit'] as const) {

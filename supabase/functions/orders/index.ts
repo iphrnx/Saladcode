@@ -5,6 +5,7 @@ import { admin } from "../_shared/db.ts";
 import { evaluatePromo, normalizePromoCode, normalizePromoType } from "../_shared/promo.ts";
 import { hasEffectivePermission, ORDER_STATUS_KEYS } from "../_shared/permissions.ts";
 import { workspaceOrderReadScope } from "../_shared/order-read-scope.ts";
+import { readWorkspaceChecks } from "../_shared/workspace-checks.ts";
 import { body, json, preflight, subPath } from "../_shared/http.ts";
 import { resolveOrderUnitPrice } from "../_shared/portions.ts";
 import { orderEvent, publishToDiner, publishToStaff } from "../_shared/realtime.ts";
@@ -1561,11 +1562,7 @@ async function cancelOrder(req: Request, id: string): Promise<Response> {
   if (currentOrder.payment_status === "PAID") {
     return json(req, { error: "This order is already paid. Please issue a refund before cancelling." }, 409);
   }
-  if (currentOrder.status === "CANCELLED") {
-    return json(req, { ok: true, status: "CANCELLED", already_cancelled: true });
-  }
-
-  const { data: result, error: txError } = await db.rpc("cancel_order_tx", {
+  const { data: result, error: txError } = await db.rpc("cancel_order_and_close_sitting", {
     p_tenant: g.session.tenantId,
     p_order_id: id,
     p_actor: actor,
@@ -1614,15 +1611,22 @@ async function cancelOrder(req: Request, id: string): Promise<Response> {
   const order = fresh ? mapOrder(fresh) : null;
 
   if (order) {
+    const sessionToken = await sessionTokenFor(order);
     await publishOrderEvent({
       type: "ORDER_UPDATED",
       tenantId: g.session.tenantId,
       order,
-      sessionToken: await sessionTokenFor(order),
+      sessionToken,
     });
+    if (result?.session_ended_at) {
+      const ended = { sessionId: order.tableSessionId, tableId: order.tableId,
+        status: "ENDED", endedAt: result.session_ended_at };
+      await publishToStaff(g.session.tenantId, "SESSION_ENDED", ended);
+      if (sessionToken) publishToDiner(sessionToken, "SESSION_ENDED", ended);
+    }
   }
 
-  return json(req, { ok: true, status: "CANCELLED", order, result });
+  return json(req, { ok: true, status: "CANCELLED", order, result, already_cancelled: result?.already_cancelled });
 }
 
 async function update(req: Request, id: string | null): Promise<Response> {
@@ -2447,103 +2451,13 @@ async function sync(req: Request): Promise<Response> {
     (changedOrders ?? []).map((o: any) => o.table_session_id).filter((id: string | null) => Boolean(id) && !tableSessions[id!])
   )] as string[];
 
-  // Phase 2: Parallelize check settlement aggregation & missing session lookups
-  const [
-    checkRowsResult,
-    checkOrdersResult,
-    checkPaymentsResult,
-    missingSessionsResult,
-  ] = await Promise.all([
-    checkIds.length
-      ? db.from("table_checks").select("id, status, invoice_number, closed_at, subtotal, tax, service_charge, total, paid_total").in("id", checkIds).eq("tenant_id", tenantId)
-      : Promise.resolve({ data: [] }),
-    checkIds.length
-      ? db.from("orders").select("check_id, table_session_id, status, total, items_total, discount, tax").in("check_id", checkIds)
-        .eq("tenant_id", tenantId).not("status", "in", "(CANCELLED,PENDING_ACTIVATION)")
-      : Promise.resolve({ data: [] }),
-    checkIds.length
-      ? db.from("check_payments").select("check_id, amount").in("check_id", checkIds)
-        .eq("tenant_id", tenantId).eq("status", "SUCCEEDED")
-      : Promise.resolve({ data: [] }),
+  const [checks, missingSessionsResult] = await Promise.all([
+    readWorkspaceChecks(db, tenantId, checkIds),
     missingSessionIds.length
       ? db.from("table_sessions").select("id, table_id, status, created_at, ended_at").eq("tenant_id", tenantId).in("id", missingSessionIds)
-      : Promise.resolve({ data: [] }),
+      : Promise.resolve({ data: [], error: null }),
   ]);
-
-  const checks: Record<string, {
-    orderCount: number;
-    orderSessionIds: Array<string | null>;
-    allServed: boolean;
-    /** Before tax: the items, less discount. What the food cost. */
-    subtotal: number;
-    tax: number;
-    total: number;
-    paid: number;
-    outstanding: number;
-    serviceCharge?: number;
-    status: string;
-    invoiceNumber: string | null;
-    closedAt: string | null;
-  }> = {};
-
-  if (checkIds.length) {
-    const checkRows = (checkRowsResult as any).data ?? [];
-    const checkOrders = (checkOrdersResult as any).data ?? [];
-    const checkPayments = (checkPaymentsResult as any).data ?? [];
-
-    for (const c of checkRows) {
-      checks[c.id] = {
-        orderCount: 0,
-        orderSessionIds: [],
-        allServed: true,
-        subtotal: 0,
-        tax: 0,
-        serviceCharge: Number(c.service_charge ?? 0),
-        total: 0,
-        paid: c.status === "PAID" ? Number(c.paid_total ?? 0) : 0,
-        outstanding: 0,
-        status: c.status,
-        invoiceNumber: c.invoice_number ?? null,
-        closedAt: c.closed_at ?? null,
-      };
-    }
-    for (const o of checkOrders) {
-      const c = checks[(o as any).check_id];
-      if (!c) continue;
-      c.orderCount += 1;
-      if (!c.orderSessionIds.includes(o.table_session_id)) c.orderSessionIds.push(o.table_session_id);
-      c.allServed = c.allServed && ["SERVED", "COMPLETED"].includes(String((o as any).status ?? "").toUpperCase());
-      c.subtotal += Number((o as any).items_total ?? 0) - Number((o as any).discount ?? 0);
-      c.tax += Number((o as any).tax ?? 0);
-      c.total += Number((o as any).total ?? 0);
-    }
-    for (const c of checkRows) {
-      const entry = checks[c.id];
-      if (!entry) continue;
-      if (entry.orderCount === 0 || entry.status === "PAID") {
-        entry.subtotal = Number(c.subtotal ?? 0);
-        entry.tax = Number(c.tax ?? 0);
-        entry.serviceCharge = Number(c.service_charge ?? 0);
-        entry.total = Number(c.total ?? 0);
-        if (entry.status === "PAID" && (!entry.paid || entry.paid === 0)) {
-          entry.paid = Number(c.paid_total || c.total || 0);
-        }
-      }
-    }
-    for (const p of checkPayments) {
-      const c = checks[(p as any).check_id];
-      if (c && c.status !== "PAID") {
-        c.paid += Number((p as any).amount ?? 0);
-      }
-    }
-    for (const c of Object.values(checks)) {
-      c.subtotal = +c.subtotal.toFixed(2);
-      c.tax = +c.tax.toFixed(2);
-      c.total = +c.total.toFixed(2);
-      c.paid = +c.paid.toFixed(2);
-      c.outstanding = +Math.max(0, c.total - c.paid).toFixed(2);
-    }
-  }
+  if (missingSessionsResult.error) return json(req, { error: missingSessionsResult.error.message }, 500);
 
   for (const row of ((missingSessionsResult as any).data ?? []) as any[]) {
     tableSessions[row.id] = {

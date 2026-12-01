@@ -105,6 +105,14 @@ assert(
   !independentSitting.sharedBill && independentSitting.total === 620 && independentSitting.due === 620,
 )
 assert('same count does not prove same sitting', sittingBillAmounts(independentCheck, 'y', [{ total: 610 }]).paid === null)
+const legacyUnpaid = { ...independentCheck, orderSessionIds: undefined }
+const legacyUnpaidSitting = sittingBillAmounts(legacyUnpaid, 'x', [{ total: 610, paymentStatus: 'UNPAID' }])
+assert('legacy payload shows its already-priced unpaid orders without unlocking shared-check actions',
+  legacyUnpaidSitting.sharedBill && legacyUnpaidSitting.due === 610)
+assert('legacy payload with any collected money leaves the allocation unknown',
+  sittingBillAmounts({ ...legacyUnpaid, paid: 100 }, 'x', [{ total: 610, paymentStatus: 'UNPAID' }]).due === null)
+assert('independent check subtracts ledger payments instead of using order payment flags',
+  sittingBillAmounts({ ...independentCheck, paid: 120, outstanding: 500 }, 'x', [{ total: 620, paymentStatus: 'UNPAID' }]).due === 500)
 assert('cancelled sitting with no bill does not invent payments', sittingBillAmounts(undefined, 'x', []).paid === 0)
 
 const readOnlyOrders = workspaceOrderReadScope(['orders.view'])

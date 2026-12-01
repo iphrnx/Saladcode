@@ -3,6 +3,7 @@ import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { guard } from "../_shared/auth.ts";
 import { hasEffectivePermission } from "../_shared/permissions.ts";
 import { workspaceOrderReadScope } from "../_shared/order-read-scope.ts";
+import { readWorkspaceChecks } from "../_shared/workspace-checks.ts";
 import { securityTopic, staffTopic } from "../_shared/realtime.ts";
 import { admin } from "../_shared/db.ts";
 import { toCamel } from "../_shared/case.ts";
@@ -295,67 +296,7 @@ Deno.serve(async (req: Request) => {
       ...(openChecks ?? []).map((c: any) => c.id),
     ])] as string[];
 
-    const checks: Record<string, {
-      orderCount: number;
-      orderSessionIds: Array<string | null>;
-      subtotal: number;
-      tax: number;
-      total: number;
-      paid: number;
-      outstanding: number;
-      status: string;
-      invoiceNumber: string | null;
-      closedAt: string | null;
-    }> = {};
-
-    if (bootstrapCheckIds.length) {
-      const [{ data: checkRows }, { data: checkOrders }, { data: checkPayments }] = await Promise.all([
-        db.from("table_checks").select("id, status, invoice_number, closed_at, subtotal, tax, total, paid_total").in("id", bootstrapCheckIds).eq("tenant_id", tenantId),
-        db.from("orders").select("check_id, table_session_id, total, items_total, discount, tax").in("check_id", bootstrapCheckIds)
-          .eq("tenant_id", tenantId).not("status", "in", "(CANCELLED,PENDING_ACTIVATION)"),
-        db.from("check_payments").select("check_id, amount").in("check_id", bootstrapCheckIds)
-          .eq("tenant_id", tenantId).eq("status", "SUCCEEDED"),
-      ]);
-
-      for (const c of checkRows ?? []) {
-        checks[c.id] = {
-          orderCount: 0,
-          orderSessionIds: [],
-          subtotal: c.status === "PAID" ? Number(c.subtotal ?? 0) : 0,
-          tax: c.status === "PAID" ? Number(c.tax ?? 0) : 0,
-          total: c.status === "PAID" ? Number(c.total ?? 0) : 0,
-          paid: c.status === "PAID" ? Number(c.paid_total ?? 0) : 0,
-          outstanding: 0,
-          status: c.status,
-          invoiceNumber: c.invoice_number ?? null,
-          closedAt: c.closed_at ?? null,
-        };
-      }
-      for (const o of checkOrders ?? []) {
-        const c = checks[(o as any).check_id];
-        if (!c) continue;
-        c.orderCount += 1;
-        if (!c.orderSessionIds.includes(o.table_session_id)) c.orderSessionIds.push(o.table_session_id);
-        if (c.status !== "PAID") {
-          c.subtotal += Number((o as any).items_total ?? 0) - Number((o as any).discount ?? 0);
-          c.tax += Number((o as any).tax ?? 0);
-          c.total += Number((o as any).total ?? 0);
-        }
-      }
-      for (const p of checkPayments ?? []) {
-        const c = checks[(p as any).check_id];
-        if (c && c.status !== "PAID") {
-          c.paid += Number((p as any).amount ?? 0);
-        }
-      }
-      for (const c of Object.values(checks)) {
-        c.subtotal = +c.subtotal.toFixed(2);
-        c.tax = +c.tax.toFixed(2);
-        c.total = +c.total.toFixed(2);
-        c.paid = +c.paid.toFixed(2);
-        c.outstanding = +Math.max(0, c.total - c.paid).toFixed(2);
-      }
-    }
+    const checks = await readWorkspaceChecks(db, tenantId, bootstrapCheckIds);
 
 
     // A staff session is identified by `guard()`; fetch the extra staff fields
