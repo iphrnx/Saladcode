@@ -67,10 +67,11 @@ const syncCheckout=state=>{
   }
   if(state.ready) checks['active-check'].allServed=true;
   if(state.status) rows=rows.map(row=>row.id==='companion'?{...row,status:state.status,updatedAt:'2026-11-29T06:30:01Z'}:row);
+  if(state.addNew) rows=[...rows.filter(o=>o.id!=='view-bill-new'),{...orders[0],id:'view-bill-new',orderNumber:901,status:state.closed?'COMPLETED':'PENDING',updatedAt:'2026-11-29T06:31:01Z'}];
   rows=[...rows];listeners.forEach(listener=>listener());
 };
 if(checkout) {
-  Object.assign(checks['active-check'],{sessionId:'active-session',anchorSessionId:'active-session',orderCount:2,total:1300,paid:200,outstanding:1100,subtotal:1200,tax:75,serviceCharge:25,allServed:false});
+  Object.assign(checks['active-check'],{sessionId:'active-session',anchorSessionId:'active-session',viewBillScopeValid:true,orderCount:2,total:1300,paid:200,outstanding:1100,subtotal:1200,tax:75,serviceCharge:25,allServed:false});
   Object.assign(orders[0],{status:'SERVED',paymentStatus:'PAID'});
   rows=[...orders,{...orders[0],id:'companion',orderNumber:900,status:'READY',updatedAt:'2026-11-29T06:30:00Z'}];
   checks['active-check'].unservedOrders=[{id:'companion',updatedAt:'2026-11-29T06:30:00Z'}];
@@ -149,6 +150,13 @@ export const edgeFetch = async (path, options) => {
   if (refund?.status==='PENDING_CONFIRMATION' && location.search.includes('other-operator')) delete refund.attemptKey;
   const order=orders.find(o=>o.checkId===checkId);
   const restaurant={name:'Fixture Cafe',address:'Fixture Lane',currencySymbol:'₹',gstin:'FIXTURE-GSTIN',fssai:'FIXTURE-FSSAI'};
+  if (url.searchParams.get('view')==='orders') {
+    const sessionId=url.searchParams.get('sessionId');
+    window.fixtureRequests.push({path:url.pathname,method:'GET',checkId,sessionId});
+    if (order.tableSessionId!==sessionId) return Response.json({}, {status:404});
+    const included=rows.filter(o=>o.tableSessionId===sessionId&&o.checkId===checkId&&!['CANCELLED','REJECTED'].includes(o.status));
+    return Response.json({checkId,sessionId,restaurant,billNumber:'TEST-REF',invoiceNumber:c.invoiceNumber,invoiceDate:'2026-11-29T06:40:00Z',paymentDate:c.invoiceNumber?'2026-11-29T06:40:00Z':null,orderNumber:order.orderNumber,orderNumbers:included.map(o=>o.orderNumber),orderType:order.orderType,table:order.table,items:included.flatMap(o=>o.items.map(i=>({...i,orderNumber:o.orderNumber,unitPrice:i.price,total:i.price}))),subtotal:c.subtotal,taxableAmount:c.subtotal,discount:0,taxBreakup:{cgstRate:2.5,sgstRate:2.5,cgstAmount:c.tax/2,sgstAmount:c.tax/2,totalTax:c.tax},serviceCharge:c.serviceCharge,grandTotal:c.total,paidTotal:c.paid,outstanding:c.outstanding,paymentStatus:c.status==='PAID'?'PAID':'UNPAID',paymentMethod:c.status==='PAID'?'UPI':null,terms:['Thank you!'],refund});
+  }
   if (url.searchParams.get('format') === 'document') return Response.json({restaurant,billNumber:c.invoiceNumber,invoiceNumber:c.invoiceNumber,invoiceDate:'2026-11-29T06:40:00Z',orderNumber:order.orderNumber,orderType:order.orderType,table:order.table,items:order.items.map(i=>({...i,unitPrice:i.price,total:i.price})),subtotal:1050,taxableAmount:1050,discount:0,taxBreakup:{cgstRate:2.5,sgstRate:2.5,cgstAmount:26.25,sgstAmount:26.25,totalTax:52.5},serviceCharge:21,grandTotal:1123.5,paymentStatus:'PAID',paymentMethod:'CASH',terms:['Thank you!'],refund});
   return Response.json({checkId,status:c.status,invoiceNumber:c.invoiceNumber,invoiceDate:'2026-11-29T06:40:00Z',closedAt:'2026-11-29T06:40:00Z', refund, totals:{...c,discount:0},orders:[order],payments:[{status:'SUCCEEDED',amount:checkout&&checkId==='active-check'?c.paid:1123.5,method:'CASH',createdAt:'2026-11-29T06:40:00Z'}]});
 };`
@@ -452,6 +460,45 @@ try {
     await openMenu('cancelled')
     assert.equal(await js(`${add}.hasAttribute('data-disabled')`), true)
     console.log('PASS Cashier Add Items uses the active table, retries exact payload across reload, isolates carts and closes checkout for the new KOT')
+  } else if (process.env.TEST_VIEW_BILL === '1') {
+    await cdp('Page.navigate', {url:`http://127.0.0.1:${addr.port}/?checkout&view-bill`})
+    const menu = '[role=menuitem]'
+    const billAction = textTarget(menu, 'View Bill')
+    const disabled = () => js(`${billAction}?.hasAttribute('data-disabled')`)
+    await openMenu()
+    assert.equal(await disabled(), true)
+    assert.deepEqual(await js(`Array.from(document.querySelectorAll('${menu}')).slice(1,3).map(b=>b.textContent.trim())`), ['Add Items','View Bill'])
+    await js('window.checkoutSync({status:"SERVED"})')
+    await wait(async () => (await disabled()) === false)
+    await click(billAction)
+    await inDialog('#900')
+    await inDialog('Bill reference')
+    await inDialog('₹1,300.00')
+    await inDialog('Balance due')
+    await inDialog('UNPAID')
+    assert.deepEqual(await js(`window.fixtureRequests.filter(r=>r.method==='GET').at(-1)`), {path:'/api/bill/check',method:'GET',checkId:'active-check',sessionId:'active-session'})
+    assert.equal(await js(`Boolean(document.querySelector('[role=dialog] button').closest('[role=dialog]').innerText.includes('Collect payment'))`), false)
+    await js('window.checkoutSync({addNew:true})')
+    await wait(() => js(`!document.querySelector('[role=dialog]')`))
+    await openMenu()
+    assert.equal(await disabled(), true)
+    await js('window.checkoutSync({closed:true,status:"COMPLETED"})')
+    await wait(async () => (await disabled()) === false)
+    await click(billAction)
+    await inDialog('INV-TEST')
+    await inDialog('Payment date')
+    await inDialog('PAID · UPI')
+    await closeDialog()
+    const refundedMenu = await openMenu('refunded')
+    assert.deepEqual(refundedMenu.find(([label]: [string]) => label === 'View Bill'), ['View Bill', false])
+    await js(`${billAction}.focus({preventScroll:true})`)
+    for (const type of ['keyDown','keyUp']) await cdp('Input.dispatchKeyEvent', { type, key:'Enter', code:'Enter', windowsVirtualKeyCode:13 })
+    await inDialog('Refunded separately · RF-749')
+    await closeDialog()
+    await openMenu('cancelled')
+    assert.equal(await disabled(), true)
+    assert.equal(await js(`window.fixtureRequests.some(r=>r.method==='POST')`), false)
+    console.log('PASS View Bill: live eligibility and invalidation, exact session, read-only unpaid bill, original paid and refunded invoices')
   } else if (process.env.TEST_ORDERS_CHECKOUT === '1') {
     const url = `http://127.0.0.1:${addr.port}/?checkout`
     const card = '[data-session-card="active-session"]'
@@ -475,7 +522,7 @@ try {
     await wait(() => js(`${pay} && !${pay}.disabled`))
     assert.equal(await text('active','h3'), 'Table 4 · Diner 1')
     assert.equal(await text('paid','h3'), 'Table 4 · Diner 2')
-    assert.deepEqual(await openMenu(), [['View Order Details',false],['Add Items',false],['View Bill',true],['Print Receipt',true],['Cancel Order',true],['Issue Refund',true]])
+    assert.deepEqual(await openMenu(), [['View Order Details',false],['Add Items',false],['View Bill',false],['Print Receipt',true],['Cancel Order',true],['Issue Refund',true]])
     await click(textTarget('[role=menuitem]', 'View Order Details'))
     await inDialog('₹1,100.00')
     await click(textTarget('[role=dialog] button','Go to Payment'))

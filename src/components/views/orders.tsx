@@ -229,7 +229,7 @@ function shortDuration(startedAt: string, endedAt: string | null, now: number): 
 
 export function OrdersView() {
   const t = useT()
-  const { data, addOrUpdateOrder, removeOrder, checks, tableSessions, refresh, syncOrders, updateCheck } = useApp()
+  const { data, addOrUpdateOrder, removeOrder, checks, tableSessions, refresh, syncOrders, updateCheck, sessionRevision } = useApp()
   /**
    * Dish photos, by menu item id.
    *
@@ -284,6 +284,7 @@ export function OrdersView() {
     autoPrint: boolean
     variant?: 'bill' | 'receipt' | 'refund'
     sessionTitle?: string
+    ordersViewSessionId?: string
   } | null>(null)
   /**
    * The clock the durations and relative date labels read.
@@ -684,6 +685,19 @@ export function OrdersView() {
     s.sessionId ? tableSessions[s.sessionId]?.tableId : undefined)
   const addTarget = addSitting && targetFor(addSitting)
   const issuedFor = (s: Sitting) => !s.sharedBill && s.checkId ? issuedBills[s.checkId] : undefined
+  const canViewSessionBill = (s: Sitting) => {
+    if (!canReadOrders || !s.sessionId || !s.checkId || s.sharedBill) return false
+    const check = checks[s.checkId]
+    if (check?.status === 'PAID' && check.invoiceNumber) return check.viewBillScopeValid !== false && check.orderCount > 0
+    return Boolean(check?.viewBillScopeValid && ['OPEN', 'UNSETTLED'].includes(check.status) &&
+      ['ACTIVE', 'ENDED'].includes(s.sessionStatus ?? '') && check.orderCount > 0 && s.allServed && checkAllowsSettlement(s) &&
+      s.orders.every(o => ['CANCELLED', 'REJECTED'].includes(o.status) || o.checkId === s.checkId))
+  }
+  const openSessionBill = (s: Sitting) => {
+    if (!canViewSessionBill(s) || !s.sessionId) return
+    setBillDoc({ checkId: s.checkId, orderId: s.latest.id, table: null, autoPrint: false, variant: 'bill',
+      sessionTitle: sittingTitle(s), ordersViewSessionId: s.sessionId })
+  }
   const openIssuedDoc = (s: Sitting, variant: 'bill' | 'receipt' | 'refund') => {
     if (!canReadOrders || !issuedFor(s)) return
     setBillDoc({ checkId: s.checkId, orderId: s.latest.id, table: null, autoPrint: false, variant, sessionTitle: sittingTitle(s) })
@@ -709,6 +723,17 @@ export function OrdersView() {
     sitting.state === 'Ended' && sitting.orders.some((order) => order.id === id),
   ))
   const detailReadOnly = sittingBoard && isEndedOrder(detailOrder?.id)
+  const viewedCheckId = billDoc?.checkId
+  const viewedSessionId = billDoc?.ordersViewSessionId
+  const viewedBillSitting = viewedSessionId && sittings.find(s => s.sessionId === viewedSessionId && s.checkId === viewedCheckId)
+  const billPreviewOpen = Boolean(billDoc && canReadOrders && (!viewedSessionId || (viewedBillSitting && canViewSessionBill(viewedBillSitting))))
+  // An invalidated preview stays closed even when service later completes.
+  if (viewedSessionId && !billPreviewOpen) setBillDoc(null)
+  const viewedCheck = viewedCheckId ? checks[viewedCheckId] : undefined
+  const billRevision = viewedBillSitting ? JSON.stringify([
+    sessionRevision, viewedCheck?.status, viewedCheck?.invoiceNumber, viewedCheck?.paid, viewedCheck?.total,
+    viewedBillSitting.orders.map(o => [o.id, o.updatedAt, o.status]),
+  ]) : undefined
   const collectingEndedCheck = paySitting?.state === 'Ended' && Boolean(paySitting.checkId && paySitting.sessionId)
   const billSitting = billDoc ? sittings.find((s) => s.state === 'Ended' && s.checkId === billDoc.checkId &&
     s.orders.some((o) => o.id === billDoc.orderId)) : undefined
@@ -1108,6 +1133,7 @@ export function OrdersView() {
                 canCollectPay={canCollectPay}
                 issued={canReadOrders ? issuedFor(sitting) : undefined}
                 canRead={canReadOrders}
+                canViewBill={canViewSessionBill(sitting)}
                 canAddItems={canCreateSessionOrder}
                 addTarget={targetFor(sitting)}
                 canCancel={canCancelSittingOrder}
@@ -1138,6 +1164,7 @@ export function OrdersView() {
                 onOpenOrders={openSitting}
                 onCompletePay={openPayment}
                 onBill={(target, variant) => openIssuedDoc(target, variant)}
+                onViewBill={() => openSessionBill(sitting)}
                 settlementRetryOrder={canComplete
                   ? completedOrderForSettlementRetry(
                     sitting.sessionId, sitting.sessionId ? tableSessions[sitting.sessionId]?.status : undefined,
@@ -1771,14 +1798,16 @@ export function OrdersView() {
       {/* The printable bill for one sitting — by check id, so it can only ever
           be the bill of the card that was pressed. */}
       <BillDialog
-        key={billDoc ? `${billDoc.checkId ?? billDoc.orderId}:${billDoc.variant ?? 'legacy'}` : 'closed'}
+        key={billPreviewOpen && billDoc ? `${billDoc.checkId ?? billDoc.orderId}:${billDoc.variant ?? 'legacy'}:${viewedSessionId ?? ''}` : 'closed'}
         orderId={billDoc?.orderId ?? null}
         checkId={billDoc?.checkId ?? null}
         tableHint={billDoc?.table ?? null}
         autoPrint={billDoc?.autoPrint ?? false}
         variant={billDoc?.variant}
         sessionTitle={billDoc?.sessionTitle}
-        staffActions={(canCollectBill || billRecoveryOrder) ? <>
+        ordersViewSessionId={viewedSessionId}
+        refreshKey={billRevision}
+        staffActions={!viewedSessionId && (canCollectBill || billRecoveryOrder) ? <>
           {billRecoveryOrder && <Button type="button" size="sm" variant="outline" disabled={Boolean(busy)} onClick={() => void updateStatus(billRecoveryOrder, 'COMPLETED')}>
             Retry settlement
           </Button>}
@@ -1789,7 +1818,7 @@ export function OrdersView() {
             Collect payment
           </Button>}
         </> : undefined}
-        open={billDoc !== null}
+        open={billPreviewOpen}
         onOpenChange={(v) => !v && setBillDoc(null)}
       />
 
@@ -2276,6 +2305,8 @@ function SittingCard({
   canWorkOrder,
   onCompletePay,
   onBill,
+  onViewBill,
+  canViewBill,
   onAddItems,
   settlementRetryOrder,
   onRetrySettlement,
@@ -2306,6 +2337,8 @@ function SittingCard({
   canWorkOrder: (order: Order) => boolean
   onCompletePay: (sitting: Sitting) => void
   onBill: (sitting: Sitting, variant: 'bill' | 'receipt') => void
+  onViewBill: () => void
+  canViewBill: boolean
   onAddItems: () => void
   settlementRetryOrder?: Order
   onRetrySettlement: (order: Order) => void
@@ -2442,7 +2475,7 @@ function SittingCard({
             <DropdownMenuContent align="end" className="w-52">
               {canRead && <DropdownMenuItem onSelect={onView}><Eye /> View Order Details</DropdownMenuItem>}
               {canAddItems && <DropdownMenuItem disabled={!addTarget || paymentBusy} onSelect={onAddItems} className={addTarget && !paymentBusy ? 'font-semibold text-primary focus:text-primary' : undefined}><PlusCircle /> Add Items</DropdownMenuItem>}
-              {canRead && <DropdownMenuItem disabled={!issued} onSelect={() => onBill(sitting, 'bill')}><FileText /> View Bill</DropdownMenuItem>}
+              {canRead && <DropdownMenuItem disabled={!canViewBill} onSelect={onViewBill}><FileText /> View Bill</DropdownMenuItem>}
               {canRead && <DropdownMenuItem disabled={!issued} onSelect={() => onBill(sitting, 'receipt')}><Printer /> Print Receipt</DropdownMenuItem>}
               {(canCancel || canRefund) && (canRead || canAddItems) && <DropdownMenuSeparator />}
               {canCancel && <DropdownMenuItem disabled={!cancellableSessionOrders(sitting).length || paymentBusy} onSelect={onCancel} className="text-destructive"><Trash2 /> Cancel Order</DropdownMenuItem>}

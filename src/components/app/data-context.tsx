@@ -211,6 +211,7 @@ export interface CheckSummary {
   orderCount: number
   allServed?: boolean
   unservedOrders?: { id: string; updatedAt: string }[]
+  viewBillScopeValid?: boolean
   orderSessionIds?: Array<string | null>
   /** Before tax: item prices less discount, as the server sums them. */
   subtotal?: number
@@ -905,6 +906,7 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
                   p.orderCount !== cur.orderCount ||
                   p.sessionId !== cur.sessionId || p.anchorSessionId !== cur.anchorSessionId ||
                   p.allServed !== cur.allServed || p.subtotal !== cur.subtotal ||
+                  p.viewBillScopeValid !== cur.viewBillScopeValid ||
                   p.unservedOrders?.length !== cur.unservedOrders?.length ||
                   p.unservedOrders?.some((o, i) => o.id !== cur.unservedOrders?.[i]?.id || o.updatedAt !== cur.unservedOrders?.[i]?.updatedAt) ||
                   p.tax !== cur.tax || p.serviceCharge !== cur.serviceCharge ||

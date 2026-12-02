@@ -48,6 +48,7 @@ interface BillData {
     id: string
     orderNumber: number
     total: number
+    subtotal?: number
     itemsTotal?: number
     items: {
       name: string
@@ -75,6 +76,7 @@ interface BillData {
   invoiceNumber?: string | null
   orderNumbers?: number[]
   paymentMethod: string | null
+  paymentDate?: string | null
   paymentStatus: string
   orderStatus: string
   payments?: any[]
@@ -137,6 +139,7 @@ function buildPrintHtml(bill: BillData, thermal = false): string {
     [isMultiOrder ? 'Order Nos' : 'Order No', orderNoLabel],
     ['Date', new Date(bill.invoiceDate).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' })],
   ]
+  if (bill.paymentDate) meta.push(['Payment date', new Date(bill.paymentDate).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' })])
   if (bill.table && bill.table.name?.trim()) {
     const tableLabel = bill.table.area?.trim()
       ? `${bill.table.name.trim()} · ${bill.table.area.trim()}`
@@ -150,7 +153,7 @@ function buildPrintHtml(bill: BillData, thermal = false): string {
 
   const itemsHtml = Array.from(orderGroups.entries())
     .map(([orderNum, groupItems]) => {
-      const groupSubtotal = groupItems.reduce((acc, it) => acc + (it.total || 0), 0)
+      const groupSubtotal = bill.orders?.find(o => o.orderNumber === orderNum)?.subtotal ?? groupItems.reduce((acc, it) => acc + (it.total || 0), 0)
       const headerRow = isMultiOrder
         ? `<tr class="order-head">
             <td colspan="4" style="padding:10px 0 3px;font-weight:700;font-size:11px;color:#111827;border-bottom:1px solid #111827;text-transform:uppercase;letter-spacing:0.04em;">
@@ -452,6 +455,7 @@ export function BillDialog({
   autoPrint,
   variant,
   sessionTitle,
+  ordersViewSessionId,
   staffActions,
 }: {
   orderId: string | null
@@ -468,7 +472,7 @@ export function BillDialog({
    * document: when the cashier records the payment, the UNPAID pill on the
    * phone has to turn PAID without the diner closing and reopening anything.
    */
-  refreshKey?: number
+  refreshKey?: number | string
   /**
    * Open a named sitting's bill instead of a single order's.
    *
@@ -484,16 +488,20 @@ export function BillDialog({
   autoPrint?: boolean
   variant?: 'bill' | 'receipt' | 'refund'
   sessionTitle?: string
+  /** The staff-only, read-only Orders preview must match both IDs. */
+  ordersViewSessionId?: string
   staffActions?: ReactNode
 }) {
-  const [bill, setBill] = useState<BillData | null>(null)
+  const [loadedBill, setBill] = useState<BillData | null>(null)
+  const [loadedRevision, setLoadedRevision] = useState<typeof refreshKey>()
+  const bill = !ordersViewSessionId || refreshKey === loadedRevision ? loadedBill : null
   const [loading, setLoading] = useState(false)
   const [refundDocument, setRefundDocument] = useState<{
     refundNumber: string; invoiceNumber: string; returnedAt: string; method: string; amount: number; tax: number;
     restaurant: BillData['restaurant'] | null; taxBreakup?: BillData['taxBreakup']
   } | null>(null)
 
-  const loadBill = async (id: string) => {
+  const loadBill = async (id: string, signal: AbortSignal) => {
     setLoading(true)
     const headers = sessionToken ? { 'x-session-token': sessionToken } : undefined
     try {
@@ -501,16 +509,25 @@ export function BillDialog({
       // empty by design, so the caller's hint fills it in for the printed
       // document.
       if (checkId) {
+        const scope = ordersViewSessionId ? `&view=orders&sessionId=${encodeURIComponent(ordersViewSessionId)}` : ''
         const res = await edgeFetch(
-          `/api/bill/check?checkId=${encodeURIComponent(checkId)}&format=${variant === 'refund' ? 'refund-document' : 'document'}`,
-          { headers },
+          `/api/bill/check?checkId=${encodeURIComponent(checkId)}&format=${variant === 'refund' ? 'refund-document' : 'document'}${scope}`,
+          { headers, signal, cache: 'no-store' },
         )
+        if (signal.aborted) return
         if (!res.ok) {
           const body = await res.json().catch(() => null)
-          toast.error(body?.error ?? 'Failed to load bill')
+          if (!signal.aborted) toast.error(body?.error ?? 'Failed to load bill')
+          if (ordersViewSessionId && !signal.aborted) setBill(null)
           return
         }
         const doc = await res.json()
+        if (signal.aborted) return
+        if (ordersViewSessionId && (doc?.sessionId !== ordersViewSessionId || doc?.checkId !== checkId || !doc?.restaurant)) {
+          setBill(null)
+          toast.error('Could not verify the selected session’s bill.')
+          return
+        }
         if (variant === 'refund') {
           if (doc.type === 'restaurant_refund_receipt' && doc.status === 'CONFIRMED') setRefundDocument(doc)
           else toast.error('No confirmed refund receipt is available')
@@ -519,6 +536,7 @@ export function BillDialog({
         const parsed = parseBillPayload(doc, tableHint)
         if (parsed) {
           setBill(parsed)
+          setLoadedRevision(refreshKey)
         }
         return
       }
@@ -527,9 +545,10 @@ export function BillDialog({
       // they ordered. A table with no check yet — or an older deployment —
       // falls through to the single-order bill below.
       if (sessionToken) {
-        const checkRes = await edgeFetch('/api/bill/check?format=document', { headers })
+        const checkRes = await edgeFetch('/api/bill/check?format=document', { headers, signal })
         if (checkRes.ok) {
           const doc = await checkRes.json()
+          if (signal.aborted) return
           const parsed = parseBillPayload(doc, tableHint)
           if (parsed) {
             setBill(parsed)
@@ -537,25 +556,27 @@ export function BillDialog({
           }
         }
       }
-      const res = await edgeFetch(`/api/bill/${id}`, { headers })
+      const res = await edgeFetch(`/api/bill/${id}`, { headers, signal })
       const data = await res.json()
+      if (signal.aborted) return
       const parsed = parseBillPayload(data, tableHint)
       if (parsed) {
         setBill(parsed)
       }
     } catch {
-      toast.error('Failed to load bill')
+      if (!signal.aborted) toast.error('Failed to load bill')
     } finally {
-      setLoading(false)
+      if (!signal.aborted) setLoading(false)
     }
   }
 
   useEffect(() => {
-    if (open && (orderId || checkId)) {
-      loadBill(orderId ?? '')
-    }
+    if (!open || (!orderId && !checkId)) return
+    const controller = new AbortController()
+    void loadBill(orderId ?? '', controller.signal)
+    return () => controller.abort()
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, orderId, sessionToken, refreshKey, checkId, variant])
+  }, [open, orderId, sessionToken, refreshKey, checkId, variant, ordersViewSessionId])
 
   // Printing means printing: the caller asked for the paper, not for the
   // preview. One shot per open — a second effect pass would print twice.
@@ -688,7 +709,7 @@ export function BillDialog({
 
             {/* Bill meta */}
             <div className="text-xs space-y-1 mb-3">
-              <div className="flex justify-between"><span className="text-gray-500">Bill No</span><span className="font-medium">{bill.invoiceNumber ?? bill.billNumber}</span></div>
+              <div className="flex justify-between"><span className="text-gray-500">{ordersViewSessionId ? bill.invoiceNumber ? 'Invoice No' : 'Bill reference' : 'Bill No'}</span><span className="font-medium">{bill.invoiceNumber ?? bill.billNumber}</span></div>
               <div className="flex justify-between">
                 <span className="text-gray-500">
                   {bill.orderNumbers && bill.orderNumbers.length > 1 ? 'Order Nos' : 'Order No'}
@@ -700,6 +721,7 @@ export function BillDialog({
                 </span>
               </div>
               <div className="flex justify-between"><span className="text-gray-500">Date</span><span>{fmtDate(bill.invoiceDate)}</span></div>
+              {bill.paymentDate && <div className="flex justify-between"><span className="text-gray-500">Payment date</span><span>{fmtDate(bill.paymentDate)}</span></div>}
               {bill.table && bill.table.name?.trim() && (
                 <div className="flex justify-between">
                   <span className="text-gray-500">Table</span>
@@ -738,7 +760,7 @@ export function BillDialog({
                   </thead>
                   <tbody>
                     {Array.from(orderGroups.entries()).map(([orderNum, groupItems]) => {
-                      const groupSubtotal = groupItems.reduce((acc, it) => acc + (it.total || 0), 0)
+                      const groupSubtotal = bill.orders?.find(o => o.orderNumber === orderNum)?.subtotal ?? groupItems.reduce((acc, it) => acc + (it.total || 0), 0)
                       return (
                         <Fragment key={orderNum}>
                           {isMultiOrder && (
@@ -812,9 +834,9 @@ export function BillDialog({
 
             {(bill.paidTotal !== undefined || bill.outstanding !== undefined) && (
               <div className="mt-2 space-y-1 text-xs">
-                {(bill.paidTotal ?? 0) > 0 && (
+                {(ordersViewSessionId || (bill.paidTotal ?? 0) > 0) && (
                   <div className="flex justify-between text-gray-500">
-                    <span>Paid (cash)</span>
+                    <span>{ordersViewSessionId ? 'Paid' : 'Paid (cash)'}</span>
                     <span>{bill.restaurant.currencySymbol}{(bill.paidTotal ?? 0).toFixed(2)}</span>
                   </div>
                 )}
@@ -824,7 +846,7 @@ export function BillDialog({
                     <span>− {bill.restaurant.currencySymbol}{(bill.refundedTotal ?? 0).toFixed(2)}</span>
                   </div>
                 )}
-                {(bill.outstanding ?? 0) > 0 && (
+                {(ordersViewSessionId || (bill.outstanding ?? 0) > 0) && (
                   <div className="flex justify-between font-semibold text-[#ea580c]">
                     <span>Balance due</span>
                     <span>{bill.restaurant.currencySymbol}{(bill.outstanding ?? 0).toFixed(2)}</span>

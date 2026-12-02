@@ -87,11 +87,14 @@ const snapshot = (id: string) => JSON.parse(sql(`select json_build_object('statu
     from public.check_payments p where p.check_id=c.id),
   'sequence', (select last_seq from public.check_invoice_counters where tenant_id=c.tenant_id))
   from public.table_checks c join public.table_sessions s on s.id=c.session_id where c.id='${id}'`))
-const newCheck = (ended: boolean, amount: number, tax = 0) => {
+const newCheck = (ended: boolean, amount: number, tax = 0, withItems = false) => {
   const session = randomUUID(), check = randomUUID()
   sql(`insert into public.table_sessions (id,tenant_id,table_id,status) values ('${session}','${tenant}','${table}','ACTIVE');
     insert into public.table_checks (id,tenant_id,table_id,session_id,anchor_session_id,total) values ('${check}','${tenant}','${table}','${session}','${session}',${amount});
-    insert into public.orders(tenant_id,table_id,table_session_id,check_id,status,total,items_total,tax) values ('${tenant}','${table}','${session}','${check}','SERVED',${amount},${amount - tax},${tax});
+    insert into public.orders(tenant_id,table_id,table_session_id,check_id,status,total,items_total,tax) values ('${tenant}','${table}','${session}','${check}','${withItems ? 'READY' : 'SERVED'}',${amount},${amount - tax},${tax});
+    ${withItems ? `insert into public.order_items(order_id,name,portion,price,quantity,status,kot_number)
+      select id,'Original','Full',${amount - tax},1,'READY',1 from public.orders where check_id='${check}';
+      update public.orders set status='SERVED' where check_id='${check}';` : ''}
     ${ended ? `update public.table_sessions set status='ENDED', ended_at=now() where id='${session}';` : ''}`)
   return { session, check }
 }
@@ -102,7 +105,7 @@ const { sequence: _sequence, ...siblingBefore } = snapshot(sibling.check)
 
 // Exercise the active-check handoff using the production read projection and
 // Bill handler against real PostgREST, ledger and settlement RPCs.
-const active = newCheck(false, 110, 5)
+const active = newCheck(false, 110, 5, true)
 sql(`update public.table_sessions set created_at=now()-interval '10 days' where id='${sibling.session}';
   update public.table_sessions set created_at=now()-interval '9 days' where id='${active.session}'`)
 assert.deepEqual(await readWorkspaceDinerNumbers(db, tenant, [table]), { [sibling.session]: 1, [active.session]: 2 })
@@ -221,6 +224,11 @@ sql(`insert into public.orders (id,tenant_id,table_id,table_session_id,check_id,
     values ('${tenant}','${active.check}',35,'CASH','existing-partial-fixture')`)
 const activeQs = new URLSearchParams({ checkId: active.check, sessionId: active.session })
 const bill = () => call(`/api/bill/check?${activeQs}`, {})
+const viewBill = (checkId = active.check, sessionId = active.session) => call(`/api/bill/check?${new URLSearchParams({ checkId, sessionId, view: 'orders', format: 'document' })}`, {})
+sql(`insert into public.order_items (order_id,name,portion,price,quantity,status,kot_number) values
+    ('${secondOrder}','Added portion','Half',25,2,'PENDING',2),
+    ('${secondOrder}','Another KOT',null,50,1,'PENDING',3),
+    ('${secondOrder}','Cancelled side',null,50,1,'CANCELLED',3);`)
 const pay = () => call('/api/bill/settle-cash', { method: 'POST', body: JSON.stringify({ ...Object.fromEntries(activeQs), idempotencyKey: 'active-cash-fixture' }) })
 const checksBefore = await readWorkspaceChecks(db, tenant, [active.check, sibling.check]);
 const activeBefore = checksBefore[active.check]
@@ -228,6 +236,9 @@ assert.equal(activeBefore.sessionId, active.session)
 assert.deepEqual(activeBefore.orderSessionIds, [active.session])
 assert.equal(activeBefore.orderCount, 2)
 assert.equal(activeBefore.allServed, false)
+assert.equal(activeBefore.viewBillScopeValid, true)
+assert.equal((await viewBill()).status, 409)
+assert.equal((await viewBill(active.check, sibling.session)).status, 404)
 assert.deepEqual(sittingBillAmounts(activeBefore, active.session, [{ total: 110 }]),
   { sharedBill: false, isSettledCheck: false, total: 210, paid: 35, due: 175 })
 assert.deepEqual(await readWorkspaceChecks(db, otherTenant, [active.check]), {})
@@ -253,15 +264,78 @@ for (const status of ['PREPARING', 'READY', 'SERVED']) {
 const due = await (await bill()).json()
 assert.equal(due.totals.outstanding, activeBefore.outstanding)
 assert.equal(due.totals.total, activeBefore.total)
+const snapshotBeforeView = snapshot(active.check)
+const preview = await viewBill()
+assert.equal(preview.status, 200, await preview.clone().text())
+const document = await preview.json()
+assert.equal(preview.headers.get('cache-control'), 'private, no-store')
+assert.equal(document.invoiceNumber, null)
+assert.equal(document.paymentStatus, 'UNPAID')
+assert.equal(document.grandTotal, 210)
+assert.equal(document.paidTotal, 35)
+assert.equal(document.outstanding, 175)
+assert.equal(document.orderNumbers.length, 2)
+assert.deepEqual(document.items.map((i: {name:string; quantity:number; portion:string}) => [i.name,i.quantity,i.portion]).sort(),
+  [['Added portion',2,'Half'],['Another KOT',1,null],['Original',1,'Full']])
+assert.deepEqual(snapshot(active.check), snapshotBeforeView)
+const stray = randomUUID()
+sql(`insert into public.orders (id,tenant_id,table_id,table_session_id,status,items_total,total) values
+  ('${stray}','${tenant}','${table}','${active.session}','PENDING',50,50);`)
+assert.equal((await readWorkspaceChecks(db, tenant, [active.check]))[active.check].viewBillScopeValid, false)
+assert.equal((await viewBill()).status, 409)
+assert.equal(sql(`select check_id is null from public.orders where id='${stray}'`), 't')
+sql(`delete from public.orders where id='${stray}'`)
 permitted = false
+assert.equal((await viewBill()).status, 403)
 assert.equal((await pay()).status, 403)
 permitted = true
+actorTenant = otherTenant
+assert.equal((await viewBill()).status, 404)
+actorTenant = tenant
 const paidActive = await pay(); assert.ok(paidActive.ok, await paidActive.clone().text())
 const activeAfter = snapshot(active.check)
 assert.equal(activeAfter.session, 'ENDED')
 assert.equal(activeAfter.status, 'PAID')
 assert.ok(activeAfter.invoice)
 assert.equal(activeAfter.ledger.filter((p: { amount: number }) => p.amount === 175).length, 1)
+const issuedView = await viewBill()
+assert.equal(issuedView.status, 200, await issuedView.clone().text())
+const issuedDocument = await issuedView.json()
+assert.equal(issuedDocument.invoiceNumber, activeAfter.invoice)
+assert.equal(issuedDocument.paymentStatus, 'PAID')
+assert.equal(issuedDocument.paymentMethod, 'CASH')
+assert.ok(issuedDocument.paymentDate)
+assert.equal(issuedDocument.grandTotal, document.grandTotal)
+assert.deepEqual(snapshot(active.check), activeAfter)
+sql(`update public.orders set status='SERVED' where id in ('${qr.id}','${qrNext.id}','${pos.id}')`)
+// The pagination fixture put its backlog on this exact QR check. It must
+// block preview even though the original and additional tickets are served.
+assert.equal((await viewBill(qr.checkId, qr.tableSessionId)).status, 409)
+const backlogIds = [...expectedIds, lateOrder]
+assert.ok(backlogIds.every(id => /^[0-9a-f-]{36}$/i.test(id)))
+sql(`delete from public.orders where tenant_id='${tenant}' and table_session_id='${qr.tableSessionId}'
+  and id in (${backlogIds.map(id => `'${id}'`).join(',')})`)
+for (const [ticket, count] of [[qr,2],[pos,1]] as const) {
+  const actual = await viewBill(ticket.checkId, ticket.tableSessionId)
+  assert.equal(actual.status, 200, await actual.clone().text())
+  const doc = await actual.json()
+  assert.equal(doc.orderType, 'DINE_IN')
+  assert.equal(doc.orderNumbers.length, count)
+  assert.ok(doc.orderNumbers.includes(ticket.orderNumber))
+  assert.ok(!doc.orderNumbers.includes(ticket.id === qr.id ? pos.orderNumber : qr.orderNumber))
+}
+for (const orderType of ['TAKEAWAY', 'DELIVERY']) {
+  const ticket = await place({ orderType });
+  sql(`update public.orders set status='SERVED' where id='${ticket.id}'`)
+  const actual = await viewBill(ticket.checkId, ticket.tableSessionId)
+  assert.equal(actual.status, 200, await actual.clone().text())
+  assert.equal((await actual.json()).orderType, orderType)
+}
+const cancelledBill = await place({ orderType: 'TAKEAWAY' })
+sql(`update public.orders set status='CANCELLED' where id='${cancelledBill.id}'`)
+const cancelledView = await viewBill(cancelledBill.checkId, cancelledBill.tableSessionId)
+assert.ok([404,409].includes(cancelledView.status), await cancelledView.clone().text())
+console.log('PASS scoped View Bill: read-only consolidated amounts/KOTs, invalid membership, tenant and role refusal, cancelled checks, non-table sessions and issued invoices')
 const paidSummary = (await readWorkspaceChecks(db, tenant, [active.check]))[active.check]
 assert.equal(paidSummary.outstanding, 0)
 assert.equal(paidSummary.paid, 210)

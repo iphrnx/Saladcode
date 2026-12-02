@@ -163,11 +163,11 @@ async function backfillSessionOrders(
 }
 
 /** Everything a bill needs, for one check that has already been resolved. */
-async function loadCheck(tenantId: string, open: any) {
+async function loadCheck(tenantId: string, open: any, scopedOrders?: any[]) {
   const db = admin();
   // Controlled backfill: if unassigned legacy orders exist in this session,
   // attach them to the open check and strictly surface any failure before computing totals.
-  if (open.id && open.session_id && open.status === "OPEN") {
+  if (!scopedOrders && open.id && open.session_id && open.status === "OPEN") {
     await backfillSessionOrders(db, tenantId, open.id, open.session_id);
   }
 
@@ -185,7 +185,7 @@ async function loadCheck(tenantId: string, open: any) {
   }
 
   const [ordersResult, paymentsResult, settingsResult, tenantResult] = await Promise.all([
-    orderQuery.order("created_at", { ascending: true }),
+    scopedOrders ? { data: scopedOrders, error: null } : orderQuery.order("created_at", { ascending: true }),
     // Every payment, including reversed ones: a refund is a line on the bill,
     // not a number that quietly disappeared from it.
     db
@@ -268,6 +268,62 @@ async function loadCheck(tenantId: string, open: any) {
   };
 }
 
+/** The Orders menu is a read-only document, not a repair or settlement path. */
+async function ordersViewCheck(req: Request, tenantId: string, sessionId: string | null, checkId: string | null) {
+  const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+  if (!sessionId || !checkId || !uuid.test(sessionId) || !uuid.test(checkId)) {
+    return json(req, { error: "Select an exact session and check." }, 400);
+  }
+  const db = admin();
+  const ignored = "(CANCELLED,REJECTED)";
+  const [checkResult, sessionResult, foreignOrders] = await Promise.all([
+    db.from("table_checks").select("*").eq("tenant_id", tenantId).eq("id", checkId).maybeSingle(),
+    db.from("table_sessions").select("status").eq("tenant_id", tenantId).eq("id", sessionId).maybeSingle(),
+    db.from("orders").select("id").eq("tenant_id", tenantId).eq("check_id", checkId)
+      .not("status", "in", ignored).or(`table_session_id.neq.${sessionId},table_session_id.is.null`).limit(1),
+  ]);
+  if (checkResult.error || sessionResult.error || foreignOrders.error) throw new Error("Could not verify the selected bill");
+  const check = checkResult.data;
+  if (!check || !sessionResult.data || (check.session_id ?? check.anchor_session_id) !== sessionId ||
+      (check.anchor_session_id && check.anchor_session_id !== sessionId)) {
+    return json(req, { error: "No bill for that session." }, 404);
+  }
+  if (foreignOrders.data?.length) return json(req, { error: "This check is not exclusive to the selected session." }, 409);
+  const issued = check.status === "PAID" && Boolean(check.invoice_number);
+  if (!issued && (!['ACTIVE', 'ENDED'].includes(sessionResult.data.status) || !['OPEN', 'UNSETTLED'].includes(check.status) || check.invoice_number)) {
+    return json(req, { error: "No payable bill for that session." }, 409);
+  }
+  const orders: any[] = [];
+  const pageSize = 250;
+  let after: string | undefined;
+  for (;;) {
+    let query = db.from("orders").select("*, items:order_items(*)").eq("tenant_id", tenantId)
+      .eq("table_session_id", sessionId).not("status", "in", ignored).order("id").limit(pageSize);
+    if (after) query = query.gt("id", after);
+    const { data, error } = await query;
+    if (error || !data) throw new Error("Could not read all session orders");
+    for (const order of data) {
+      if (order.check_id !== checkId || !["SERVED", "COMPLETED"].includes(order.status)) {
+        return json(req, { error: "All orders must be served and belong to this session's check before it can be viewed." }, 409);
+      }
+      if (!Array.isArray(order.items)) throw new Error("Could not verify bill items");
+      const items = order.items.filter((item: any) => item.status !== "CANCELLED");
+      // Use stored charged amounts. Do not invent a new tax or discount when
+      // historical records disagree about what was charged for a voided line.
+      if (!issued && items.length !== order.items.length && Math.round(Number(order.items_total) * 100) !==
+          items.reduce((n: number, item: any) => n + Math.round(Number(item.price) * 100) * Number(item.quantity), 0)) {
+        return json(req, { error: "Cancelled items have not been reconciled with this bill." }, 409);
+      }
+      if (items.length) orders.push({ ...order, items });
+    }
+    if (data.length < pageSize) break;
+    after = data[data.length - 1].id;
+  }
+  if (!orders.length) return json(req, { error: "No items to bill for this session." }, 404);
+  orders.sort((a, b) => a.order_number - b.order_number);
+  return loadCheck(tenantId, check, orders);
+}
+
 /**
  * The consolidated check, rendered in the same shape as the single-order bill.
  *
@@ -302,8 +358,9 @@ function dinerDocument(
   tenant: any,
   table: { name: string; seats?: number; area?: string } | null = null,
   fssai: string | null = null,
+  preserveIssued = false,
 ) {
-  const isPaidCheck = check.status === "PAID" && check.total != null && Number(check.total) > 0;
+  const isPaidCheck = check.status === "PAID" && check.total != null && (preserveIssued || Number(check.total) > 0);
   const total = isPaidCheck ? Number(check.total) : +orders.reduce((s: number, o: any) => s + Number(o.total), 0).toFixed(2);
   const tax = isPaidCheck && check.tax != null ? Number(check.tax) : +orders.reduce((s: number, o: any) => s + Number(o.tax), 0).toFixed(2);
   const subtotal = isPaidCheck && check.subtotal != null ? Number(check.subtotal) : +orders.reduce((s: number, o: any) => s + Number(o.items_total), 0).toFixed(2);
@@ -422,6 +479,8 @@ async function getCheck(req: Request): Promise<Response> {
   // that session's table — so a diner can only ever read the bill for the
   // table they are sitting at, never another one and never another tenant.
   const g = await guard(req, { permission: "orders.view" });
+  const ordersView = url.searchParams.get("view") === "orders" && url.searchParams.get("format") === "document";
+  if (ordersView && !g.ok) return g.response;
   let tenantId: string;
   let sessionId: string | null = url.searchParams.get("sessionId");
   // A sitting, named outright. Staff only — the diner path below pins the
@@ -441,10 +500,11 @@ async function getCheck(req: Request): Promise<Response> {
 
   let data;
   try {
-    data = await checkForTenant(tenantId, sessionId, checkId);
+    data = ordersView ? await ordersViewCheck(req, tenantId, sessionId, checkId) : await checkForTenant(tenantId, sessionId, checkId);
   } catch {
     return json(req, { error: "Could not load the complete bill. Please try again." }, 503);
   }
+  if (data instanceof Response) return data;
   if (!data) return json(req, { error: "No bill for that table yet." }, 404);
 
   const { check, orders, payments, gstin } = data;
@@ -487,7 +547,7 @@ async function getCheck(req: Request): Promise<Response> {
 
   const format = url.searchParams.get("format");
   if (format === "document" || format === "refund-document") {
-    const document = dinerDocument(check, live, payments, gstin, data.tenant, data.table, data.fssai);
+    const document = dinerDocument(check, live, payments, gstin, data.tenant, data.table, data.fssai, ordersView);
     if (format === "refund-document") {
       if (fullRefund?.status !== "CONFIRMED") return json(req, { error: "No confirmed refund receipt." }, 404);
       return json(req, {
@@ -501,7 +561,19 @@ async function getCheck(req: Request): Promise<Response> {
       });
     }
     // The invoice still records the original payment. Refund evidence sits alongside it.
-    return json(req, { ...document, refund: fullRefund?.status === "CONFIRMED" ? fullRefund : null });
+    const lastPayment = ordersView ? [...payments].reverse().find((p: any) => p.status === "SUCCEEDED") : null;
+    const response = json(req, {
+      ...document,
+      ...(ordersView ? {
+        checkId: check.id, sessionId,
+        paymentStatus: check.status === "PAID" ? "PAID" : "UNPAID",
+        paymentMethod: lastPayment?.method ?? null,
+        paymentDate: check.status === "PAID" ? lastPayment?.created_at ?? check.invoice_date ?? check.closed_at : null,
+      } : {}),
+      refund: fullRefund?.status === "CONFIRMED" ? fullRefund : null,
+    });
+    if (ordersView) response.headers.set('Cache-Control', 'private, no-store');
+    return response;
   }
 
   // Tax is the sum of what each order was charged at the time it was
