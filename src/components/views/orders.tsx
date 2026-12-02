@@ -802,11 +802,14 @@ export function OrdersView() {
         const sortedKots = Array.from(kotMap.keys()).sort((a, b) => a - b)
         for (const kot of sortedKots) {
           const items = kotMap.get(kot)!
+          const serviceItems = items.filter((item) => item.status !== 'CANCELLED')
           let ticketStatus = o.status
-          if (items.some((i) => i.status === 'PENDING')) ticketStatus = 'PENDING'
-          else if (items.some((i) => i.status === 'PREPARING')) ticketStatus = 'PREPARING'
-          else if (items.some((i) => i.status === 'READY')) ticketStatus = 'READY'
-          else if (items.length > 0 && items.every((i) => i.status === 'SERVED')) ticketStatus = 'SERVED'
+          if (!serviceItems.length) ticketStatus = 'CANCELLED'
+          else if (serviceItems.some((i) => i.status === 'PENDING')) ticketStatus = 'PENDING'
+          else if (serviceItems.some((i) => i.status === 'PREPARING')) ticketStatus = 'PREPARING'
+          else if (serviceItems.some((i) => i.status === 'READY')) ticketStatus = 'READY'
+          else if (serviceItems.every((i) => i.status === 'COMPLETED')) ticketStatus = 'COMPLETED'
+          else if (serviceItems.every((i) => i.status === 'SERVED' || i.status === 'COMPLETED')) ticketStatus = 'SERVED'
 
           const kotTotal = items.reduce((s, it) => s + it.price * it.quantity, 0)
           tickets.push({

@@ -181,6 +181,7 @@ assert.equal((await (await syncQr()).json()).orders.some((o: {tableId: string}) 
 actorTenant = tenant
 console.log('PASS QR/POS metadata: first, held and repeat orders, bootstrap/delta parity, per-session checks, tenant and capability isolation')
 
+
 // Simulate a disconnected workspace whose backlog contains more than one page
 // at an identical Postgres timestamp, including fractional seconds.
 const backlog = sql(`with inserted as (
@@ -594,3 +595,28 @@ if (!baseline) {
   }
   console.log('PASS applied mixed rates despite settings change, owner-only concurrent recovery, and retryable required-query failures')
 }
+
+// This additional sitting must not affect the earlier fixed diner numbering.
+actorTenant = tenant
+const kotSitting = newCheck(false, 20)
+const kotOrder = sql(`select id from public.orders where check_id='${kotSitting.check}'`)
+sql(`update public.orders set status='READY' where id='${kotOrder}';
+  insert into public.order_items(order_id,name,price,quantity,status,kot_number) values
+    ('${kotOrder}','First KOT',10,1,'SERVED',1),('${kotOrder}','Second KOT',10,1,'READY',2),('${kotOrder}','Cancelled line',0,1,'CANCELLED',2);
+  alter table public.orders add constraint reject_kot_parent_for_test check(id <> '${kotOrder}' or status <> 'SERVED') not valid`)
+const serveKot = (kotNumber: number) => ordersRoute(new Request(`${rest}/functions/v1/orders/${kotOrder}`, {
+  method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ status: 'SERVED', kotNumber }),
+}))
+assert.equal((await serveKot(2)).status, 500)
+assert.equal(sql(`select status from public.order_items where order_id='${kotOrder}' and name='Second KOT'`), 'READY')
+sql(`alter table public.orders drop constraint reject_kot_parent_for_test;
+  update public.order_items set status='READY' where order_id='${kotOrder}' and kot_number=1`)
+const servedTickets = await Promise.all([serveKot(1), serveKot(2)])
+for (const res of servedTickets) assert.equal(res.status, 200, await res.clone().text())
+assert.equal(sql(`select status from public.orders where id='${kotOrder}'`), 'SERVED')
+assert.equal((await readWorkspaceChecks(db, tenant, [kotSitting.check]))[kotSitting.check].allServed, true)
+const versionAfterServing = sql(`select updated_at from public.orders where id='${kotOrder}'`)
+assert.equal((await serveKot(2)).status, 200)
+assert.equal(sql(`select updated_at from public.orders where id='${kotOrder}'`), versionAfterServing)
+assert.equal(sql(`select status from public.order_items where order_id='${kotOrder}' and name='Cancelled line'`), 'CANCELLED')
+console.log('PASS KOT Edge/PostgREST: parent failure rolls back items, concurrent service derives the parent, and retry is idempotent')
