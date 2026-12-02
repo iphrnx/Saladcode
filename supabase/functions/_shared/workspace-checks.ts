@@ -1,5 +1,35 @@
 import type { admin } from './db.ts';
 
+export type WorkspaceService = { orderCount: number; unservedOrders: { id: string; updatedAt: string }[] };
+
+/** Unlike a bill, service belongs to a session, including orders not on its current check. */
+export async function readWorkspaceService(db: ReturnType<typeof admin>, tenantId: string, sessionIds: string[]) {
+  const service: Record<string, WorkspaceService> = {};
+  for (const id of sessionIds) service[id] = { orderCount: 0, unservedOrders: [] };
+  const pageSize = 500;
+  for (let i = 0; i < sessionIds.length; i += 80) {
+    const batch = sessionIds.slice(i, i + 80);
+    let after: string | undefined;
+    for (;;) {
+      let query = db.from('orders').select('id,table_session_id,status,updated_at')
+        .eq('tenant_id', tenantId).in('table_session_id', batch).not('status', 'in', '(CANCELLED,REJECTED)')
+        .order('id').limit(pageSize);
+      if (after) query = query.gt('id', after);
+      const { data, error } = await query;
+      if (error) throw error;
+      const rows = data ?? [];
+      for (const row of rows) {
+        const summary = service[row.table_session_id];
+        summary.orderCount++;
+        if (!['SERVED', 'COMPLETED'].includes(row.status)) summary.unservedOrders.push({ id: row.id, updatedAt: row.updated_at });
+      }
+      if (rows.length < pageSize) break;
+      after = rows[rows.length - 1].id;
+    }
+  }
+  return service;
+}
+
 type WorkspaceCheck = {
   sessionId: string | null;
   anchorSessionId: string | null;

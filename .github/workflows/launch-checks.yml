@@ -30,6 +30,7 @@ jobs:
             ./node_modules/.bin/tsx "scripts/test-${suite}.mts" || exit 1
           done
           ./node_modules/.bin/tsx scripts/test-owner-session-liveness.mts
+          ./node_modules/.bin/tsx scripts/test-order-service.mts
       - run: npm run build
   orders-browser:
     # Use the runner's sandboxed Chrome, without Ubuntu 24's additional userns restrictions.
@@ -56,6 +57,7 @@ jobs:
           TEST_ORDERS_CHECKOUT=1 ./node_modules/.bin/tsx scripts/test-orders-redesign-browser.mts
           TEST_QR_METADATA=1 ./node_modules/.bin/tsx scripts/test-orders-redesign-browser.mts
           TEST_ADD_ITEMS=1 ./node_modules/.bin/tsx scripts/test-orders-redesign-browser.mts
+          TEST_BATCH_CANCEL=1 ./node_modules/.bin/tsx scripts/test-orders-redesign-browser.mts
           TEST_VIEW_BILL=1 ./node_modules/.bin/tsx scripts/test-orders-redesign-browser.mts
   migration-rehearsal:
     runs-on: ubuntu-latest

@@ -16,6 +16,7 @@ const cases = ['active','paid','cancelled','refunded'];
 const responsive = location.search.includes('responsive');
 const inline = location.search.includes('inline');
 const checkout = location.search.includes('checkout');
+const batchCancel = location.search.includes('cancel-batch');
 const addTest = location.search.includes('add-items');
 const orders = cases.map((key, index) => ({ id:key, orderNumber:746+index, orderType:'DINE_IN', tableSessionId:key+'-session', checkId:key+'-check', tableId:'table', table:{ name:'Table 4', area:'Main Hall', seats:4 }, itemsTotal:1050, discount:0, tax:52.5, serviceCharge:21, total:1123.5, paymentMethod:'CASH', paymentStatus:index===1 || index===3 ? 'PAID' : 'UNPAID', status:['READY','COMPLETED','CANCELLED','COMPLETED'][index], createdAt:'2026-11-29T06:25:00Z', items:['Half','Full','Quarter'].map((portion, i) => ({id:key+i,name:'Matar Paneer',price:350,quantity:1,portion,status:index===2?'CANCELLED':'SERVED'})) }));
 if (responsive) {
@@ -44,6 +45,13 @@ if (addTest) {
 const refresh=async()=>{};
 const menuItems=[{id:'ice',name:'Ice Cream',available:true,price:100,rating:0,reviewCount:0}];
 let rows=orders;
+if (batchCancel) {
+  rows=[...orders,{...orders[0],id:'batch-second',orderNumber:902,status:'READY'}];
+  window.serveCancellationTicket=()=>{
+    rows=rows.map(row=>row.id==='active'?{...row,status:'SERVED'}:row);
+    listeners.forEach(listener=>listener());
+  };
+}
 const listeners=new Set();
 const subscribe=listener=>{listeners.add(listener);return ()=>listeners.delete(listener);};
 const getRows=()=>rows;
@@ -68,6 +76,10 @@ const syncCheckout=state=>{
   if(state.ready) checks['active-check'].allServed=true;
   if(state.status) rows=rows.map(row=>row.id==='companion'?{...row,status:state.status,updatedAt:'2026-11-29T06:30:01Z'}:row);
   if(state.addNew) rows=[...rows.filter(o=>o.id!=='view-bill-new'),{...orders[0],id:'view-bill-new',orderNumber:901,status:state.closed?'COMPLETED':'PENDING',updatedAt:'2026-11-29T06:31:01Z'}];
+  if(state.extra) {
+    tableSessions['active-session'].service={orderCount:4,unservedOrders:[{id:'extra',updatedAt:'2026-11-29T06:32:00Z'}]};
+    if(state.extra!=='hidden') rows=[...rows.filter(o=>o.id!=='extra'),{...orders[0],id:'extra',orderNumber:901,status:state.extra,updatedAt:'2026-11-29T06:32:01Z'}];
+  }
   rows=[...rows];listeners.forEach(listener=>listener());
 };
 if(checkout) {
@@ -75,6 +87,7 @@ if(checkout) {
   Object.assign(orders[0],{status:'SERVED',paymentStatus:'PAID'});
   rows=[...orders,{...orders[0],id:'companion',orderNumber:900,status:'READY',updatedAt:'2026-11-29T06:30:00Z'}];
   checks['active-check'].unservedOrders=[{id:'companion',updatedAt:'2026-11-29T06:30:00Z'}];
+  tableSessions['active-session'].service={orderCount:3,unservedOrders:[{id:'companion',updatedAt:'2026-11-29T06:30:00Z'}]};
   // The server owns three orders; only two are in this workspace window.
   checks['active-check'].orderCount=3;
   window.checkoutSync=patch=>{
@@ -135,7 +148,10 @@ export const edgeFetch = async (path, options) => {
       }
       return Response.json({...orders[0],id:'new-order',orderNumber:820,status:'PENDING'});
     }
-    if (url.pathname === '/api/orders/active/cancel') return Response.json({order:{...orders[0],status:'CANCELLED'}});
+    if (url.pathname === '/api/orders/active/cancel' || (batchCancel && url.pathname === '/api/orders/batch-second/cancel')) {
+      const id=url.pathname.split('/')[3];
+      return Response.json({order:{...rows.find(o=>o.id===id),status:'CANCELLED',updatedAt:'2026-11-29T06:50:00Z'}});
+    }
     if (url.pathname === '/api/bill/refund') {
       const response=await fetch('/fixture-refund', {method:'POST',body:JSON.stringify(body)});
       if (sessionStorage.getItem('drop-refund-'+body.step)) {
@@ -196,7 +212,16 @@ window.qrSync={
   settle(){settled=true;},
   finishDelta(){pendingDelta?.();pendingDelta=undefined;},
 };
-export async function edgeFetch(path){
+let trackerReads=0, releaseTracker;
+window.dinerFixture={reads:()=>trackerReads, release:()=>releaseTracker?.()};
+export async function edgeFetch(path, options){
+  if (path==='/api/table-session/orders') {
+    if (options?.headers['x-session-token'] !== 'qr-tracker-fixture') return Response.json({}, {status:401});
+    const request=++trackerReads;
+    if (request===2) await new Promise(resolve=>{releaseTracker=resolve;});
+    const status=request===1?'PENDING':request===2?'PREPARING':'SERVED';
+    return Response.json({orders:[{...first,status}]});
+  }
   if(path==='/api/bootstrap'){
     window.qrSync.counts.bootstrap=++bootstrapCount;
     const rows=bootstrapCount>=3?endedState():bootstrapCount===1&&sessionStorage.getItem('qr-repeat')?state():{orders:[pos],tableSessions:{'pos-session':makeSession('pos',null)}};
@@ -219,7 +244,7 @@ export async function edgeFetch(path){
   return Response.json({}, {status:404});
 }`
 const bundled = await build({ stdin: { contents: qrMetadata
-  ? `import {createRoot} from 'react-dom/client';import {OrdersView} from './src/components/views/orders';import {AppDataProvider,useApp} from './src/components/app/data-context';function Test(){const {refresh}=useApp();window.refreshWorkspace=refresh;return <OrdersView/>}createRoot(document.getElementById('root')).render(<AppDataProvider><Test/></AppDataProvider>)`
+  ? `import {useState} from 'react';import {createRoot} from 'react-dom/client';import {OrdersView} from './src/components/views/orders';import {AppDataProvider,useApp} from './src/components/app/data-context';import {DinerOrderTracker} from './src/components/public/diner-order-tracker';function Test(){const {refresh}=useApp();window.refreshWorkspace=refresh;return <OrdersView/>}function Tracker(){const [key,setKey]=useState(0);window.dinerSignal=()=>setKey(i=>i+1);return <DinerOrderTracker sessionToken="qr-tracker-fixture" refreshKey={key}/>;}createRoot(document.getElementById('root')).render(location.search.includes('diner-tracker')?<Tracker/>:<AppDataProvider><Test/></AppDataProvider>)`
   : `import {createRoot} from 'react-dom/client';import {Toaster} from 'sonner';import {OrdersView} from './src/components/views/orders';createRoot(document.getElementById('root')).render(<><OrdersView />{location.search.includes('inline') && <Toaster />}</>)`, loader: 'tsx', resolveDir: process.cwd() }, bundle: true, jsx: 'automatic', write: false, define: { 'process.env': '{}' }, plugins: [{ name: 'local-fixtures', setup(plugin) {
   if (qrMetadata) {
     plugin.onResolve({ filter: /^@\/lib\/(?:edge|supabase\/client)$/ }, () => ({ path: 'qr', namespace: 'test' }))
@@ -430,6 +455,19 @@ try {
     assert.equal(await text('qr','h3'), 'Table 42 · Diner 2')
     assert.equal(await text('pos','h3'), 'Table 42 · Diner 1')
     console.log('PASS workspace provider: QR metadata on initial delta, reconnect/repeat order, failed cursor retry, stale bootstrap/delta in both directions and independent POS diner')
+    await cdp('Page.navigate', { url:`http://127.0.0.1:${addr.port}/?diner-tracker` })
+    await wait(() => js(`document.querySelector('[data-order-tracker]')?.ariaLabel === '1 active order'`))
+    await click(`document.querySelector('[data-order-tracker]')`)
+    const trackerStatus = (status: string) => js(`document.querySelector('[data-order-tracker-panel]')?.innerText.includes(${JSON.stringify(status)})`)
+    await wait(() => trackerStatus('Pending'))
+    await js(`window.dinerSignal()`)
+    await wait(() => js(`window.dinerFixture.reads()===2`))
+    await js(`window.dinerSignal()`)
+    await wait(() => trackerStatus('Served'))
+    await js(`window.dinerFixture.release()`)
+    await cdp('Runtime.evaluate', { expression: 'new Promise(resolve=>requestAnimationFrame(()=>resolve(true)))', awaitPromise: true })
+    assert.equal(await trackerStatus('Served'), true)
+    console.log('PASS QR diner tracker: a delayed Preparing response cannot overwrite Served')
   } else if (process.env.TEST_ADD_ITEMS === '1') {
     await cdp('Page.navigate', {url:`http://127.0.0.1:${addr.port}/?add-items`})
     const add = textTarget('[role=menuitem]', 'Add Items')
@@ -460,6 +498,34 @@ try {
     await openMenu('cancelled')
     assert.equal(await js(`${add}.hasAttribute('data-disabled')`), true)
     console.log('PASS Cashier Add Items uses the active table, retries exact payload across reload, isolates carts and closes checkout for the new KOT')
+  } else if (process.env.TEST_BATCH_CANCEL === '1') {
+    await cdp('Page.navigate', {url:`http://127.0.0.1:${addr.port}/?cancel-batch`})
+    await openMenu()
+    await click(textTarget('[role=menuitem]', 'Cancel Order'))
+    await inDialog('Orders to cancel')
+    const choice = (i: number) => `document.querySelectorAll('[role=dialog] input[type=checkbox]')[${i}]`
+    assert.equal(await js(`document.querySelectorAll('[role=dialog] input[type=checkbox]').length`), 2)
+    await click(choice(0))
+    await click(choice(1))
+    await click(`document.querySelector('[role=dialog] button[aria-pressed="false"]')`)
+    await click(textTarget('[role=dialog] button', 'Confirm Cancellation'))
+    await wait(() => js(`!document.querySelector('[role=dialog]')`))
+    assert.deepEqual(await js(`window.fixtureRequests.map(r=>r.path).filter(p=>p.endsWith('/cancel')).sort()`), ['/api/orders/active/cancel','/api/orders/batch-second/cancel'])
+    console.log('PASS multi-ticket cancellation uses only the selected independent session and sends one request per ticket')
+    await cdp('Page.reload')
+    await openMenu()
+    await click(textTarget('[role=menuitem]', 'Cancel Order'))
+    const selectOrder = (number: number) => `Array.from(document.querySelectorAll('[role=dialog] label')).find(x=>x.textContent.includes('Order #${number}'))?.querySelector('input')`
+    await click(selectOrder(746))
+    await js('window.serveCancellationTicket()')
+    await wait(() => js(`!${selectOrder(746)}`))
+    assert.equal(await js(`Boolean(${selectOrder(902)})`), true, 'Remaining eligible ticket must stay selectable after a live status change')
+    await click(selectOrder(902))
+    await click(`document.querySelector('[role=dialog] button[aria-pressed="false"]')`)
+    await click(textTarget('[role=dialog] button', 'Confirm Cancellation'))
+    await wait(() => js(`!document.querySelector('[role=dialog]')`))
+    assert.deepEqual(await js(`window.fixtureRequests.map(r=>r.path).filter(p=>p.endsWith('/cancel'))`), ['/api/orders/batch-second/cancel'])
+    console.log('PASS cancellation selection reconciles when another client serves the selected ticket')
   } else if (process.env.TEST_VIEW_BILL === '1') {
     await cdp('Page.navigate', {url:`http://127.0.0.1:${addr.port}/?checkout&view-bill`})
     const menu = '[role=menuitem]'
@@ -515,9 +581,25 @@ try {
     assert.equal(await js(`${tab('Served')}.lastElementChild.textContent`), '1')
     await js('window.checkoutSync({second:true,status:"SERVED"})')
     await wait(() => js(`${pay} && !${pay}.disabled`))
+    assert.equal(await text('active','[data-serve-chip]'), 'Service Complete')
     assert.equal(await text('active','h3'), 'Table 4 · Diner 1')
     await click(tab('All'))
     assert.equal(await text('paid','h3'), 'Table 4 · Diner 2')
+    await click(pay)
+    await inDialog('₹1,100.00')
+    const confirmPayment = `Array.from(document.querySelectorAll('[role=dialog] button')).find(b=>b.textContent.trim().startsWith('Confirm Payment'))`
+    await wait(() => js(`${confirmPayment} && !${confirmPayment}.disabled`))
+    await js('window.checkoutSync({extra:"hidden"})')
+    await wait(() => js(`${confirmPayment}?.disabled`))
+    await wait(() => js(`${pay}?.disabled`))
+    assert.equal(await text('active','[data-serve-chip]'), 'Service Pending')
+    await js('window.checkoutSync({extra:"PENDING"})')
+    await wait(() => js(`Boolean(document.querySelector('[data-order-row="extra"]'))`))
+    assert.equal(await js(`${pay}.disabled`), true)
+    await js('window.checkoutSync({extra:"SERVED"})')
+    await wait(async () => (await text('active','[data-serve-chip]')) === 'Service Complete')
+    assert.equal(await js(`${confirmPayment}?.disabled`), true, 'Do not confirm against the bill loaded before the new order')
+    await click(textTarget('[role=dialog] button','Go Back'))
     await cdp('Page.reload')
     await wait(() => js(`${pay} && !${pay}.disabled`))
     assert.equal(await text('active','h3'), 'Table 4 · Diner 1')

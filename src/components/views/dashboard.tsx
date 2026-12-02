@@ -1,7 +1,7 @@
 'use client'
 
 import { useMemo, useState, useRef, useEffect, useCallback } from 'react'
-import { useApp } from '@/components/app/data-context'
+import { useApp, type Order } from '@/components/app/data-context'
 import { useT } from '@/lib/i18n'
 import { useStore } from '@/lib/store'
 import { edgeFetch } from '@/lib/edge'
@@ -10,6 +10,7 @@ import { useAccessDenied } from '@/lib/use-access-denied'
 import { AccessDenied } from '@/components/shared/access-denied'
 import { hasPermission, hasEffectivePermission } from '@/lib/permissions'
 import { sortTables } from '@/lib/table-order'
+import { mergeFloorOrders } from '@/lib/order-service'
 import { cn } from '@/lib/utils'
 import { formatCurrency } from '@/lib/constants'
 import { normalizePortions, normalizePortionKey, type MenuPortion } from '@/lib/portions'
@@ -717,12 +718,15 @@ export function DashboardView() {
   // a failure leaves the previous list in place rather than blanking a page
   // that already loaded.
   const sessionsLoadedOnce = useRef(false)
+  const floorRead = useRef(0)
   const loadSessions = useCallback(async () => {
-    if (!tenant?.id) return
+    if (!tenantId) return
+    const request = ++floorRead.current
     try {
-      const res = await edgeFetch('/api/table-session/active', { headers: { 'x-tenant-id': tenant?.id ?? '' } })
+      const res = await edgeFetch('/api/table-session/active', { headers: { 'x-tenant-id': tenantId } })
       await failIfNotOk(res, 'the table sessions')
       const json = await res.json()
+      if (request !== floorRead.current) return
       // The endpoint answers { sessions, pendingBills }; the old bare array is
       // still accepted so a cached bundle cannot blank the floor.
       if (Array.isArray(json)) {
@@ -733,16 +737,16 @@ export function DashboardView() {
       }
       sessionsLoadedOnce.current = true
     } catch (err) {
-      if (!sessionsLoadedOnce.current) handleLoad(err, 'the table sessions')
+      if (request === floorRead.current && !sessionsLoadedOnce.current) handleLoad(err, 'the table sessions')
     }
-  }, [tenant, handleLoad])
+  }, [tenantId, handleLoad])
 
   useEffect(() => {
     loadSessions()
     // The poll is the safety net; sessionRevision is the live path, bumped the
     // moment a session ends so the card disappears without a reload.
     const t = setInterval(loadSessions, 30000)
-    return () => clearInterval(t)
+    return () => { ++floorRead.current; clearInterval(t) }
   }, [loadSessions, sessionRevision])
 
   /**
@@ -897,7 +901,7 @@ export function DashboardView() {
       paid: number
       outstanding: number
       statusTone: 'orange' | 'amber' | 'emerald' | 'blue' | 'purple' | 'slate'
-      statusStage: 'New KOT' | 'Preparing' | 'Served' | 'Bill Requested' | 'Verifying' | 'Open'
+      statusStage: 'New KOT' | 'Preparing' | 'Ready' | 'Served' | 'Bill Requested' | 'Verifying' | 'Open'
       statusLabel: string
       itemSummary: string
       items: Array<{ name: string; quantity: number; portion?: string | null; status?: string }>
@@ -943,8 +947,9 @@ export function DashboardView() {
         let paid = 0
         let outstanding = 0
 
-        const orders = s.order_rows || []
-        const activeOrders = orders.filter((o: any) => o.status !== 'CANCELLED' && o.status !== 'PENDING_ACTIVATION')
+        const orders: Array<Pick<Order, 'id' | 'status' | 'total' | 'items'> & { updated_at?: string; created_at?: string }> = s.order_rows || []
+        const sessionOrders = mergeFloorOrders(orders, (data?.orders ?? []).filter(o => o.tableSessionId === s.id))
+        const activeOrders = sessionOrders.filter((o: any) => !['CANCELLED', 'REJECTED', 'PENDING_ACTIVATION'].includes(o.status))
         const ordersTotal = activeOrders.reduce((sum: number, o: any) => sum + Number(o.total || 0), 0)
 
         if (s.check) {
@@ -963,14 +968,9 @@ export function DashboardView() {
         if (total > 0 && outstanding <= 0.01 && (s.check?.status === 'PAID' || (activeOrders.length > 0 && activeOrders.every((o: any) => o.status === 'COMPLETED')))) return
         if (total === 0 && activeOrders.length === 0) return
 
-        // Correlate strictly with app orders belonging to this exact session
-        const matchingAppOrders = (data?.orders || []).filter(
-          (o: any) => o.tableSessionId === s.id && o.status !== 'CANCELLED' && o.status !== 'PENDING_ACTIVATION'
-        )
-
         // Gather all dish items across orders (preserve saved unit price at order time, including ₹0.00)
         const allItems: Array<{ id?: string; name: string; quantity: number; price: number; portion?: string | null; status?: string }> = []
-        const combinedOrderSources = matchingAppOrders.length > 0 ? matchingAppOrders : activeOrders
+        const combinedOrderSources = activeOrders
         for (const ord of combinedOrderSources) {
           if (Array.isArray(ord.items)) {
             for (const it of ord.items) {
@@ -988,7 +988,8 @@ export function DashboardView() {
         const itemSummary = getItemSummary(allItems)
 
         // Elapsed time / last activity
-        const lastActivityAt = s.lastSeenAt || s.updatedAt || s.createdAt || combinedOrderSources[0]?.createdAt || combinedOrderSources[0]?.created_at || null
+        const first = combinedOrderSources[0]
+        const lastActivityAt = s.lastSeenAt || s.updatedAt || s.createdAt || (first && ('createdAt' in first ? first.createdAt : first.created_at)) || null
         const elapsed = formatElapsed(lastActivityAt)
 
         // Payment verification and bill requested detection
@@ -1003,7 +1004,7 @@ export function DashboardView() {
         )
 
         // Dynamic status pill
-        let statusStage: 'New KOT' | 'Preparing' | 'Served' | 'Bill Requested' | 'Verifying' | 'Open' = 'Open'
+        let statusStage: 'New KOT' | 'Preparing' | 'Ready' | 'Served' | 'Bill Requested' | 'Verifying' | 'Open' = 'Open'
         let statusTone: 'orange' | 'amber' | 'emerald' | 'blue' | 'purple' | 'slate' = 'slate'
 
         if (isVerifyingPayment) {
@@ -1012,13 +1013,16 @@ export function DashboardView() {
         } else if (isBillRequested) {
           statusStage = 'Bill Requested'
           statusTone = 'blue'
-        } else if (s.activationStatus === 'PENDING' || orders.some((o: any) => o.status === 'PENDING' || o.status === 'PENDING_ACTIVATION') || matchingAppOrders.some((o: any) => o.status === 'PENDING' || o.status === 'PENDING_ACTIVATION')) {
+        } else if (s.activationStatus === 'PENDING' || sessionOrders.some((o: any) => o.status === 'PENDING' || o.status === 'PENDING_ACTIVATION')) {
           statusStage = 'New KOT'
           statusTone = 'orange'
         } else if (combinedOrderSources.some((o: any) => o.status === 'CONFIRMED' || o.status === 'PREPARING')) {
           statusStage = 'Preparing'
           statusTone = 'amber'
-        } else if (combinedOrderSources.length > 0 && combinedOrderSources.every((o: any) => o.status === 'READY' || o.status === 'SERVED' || o.status === 'COMPLETED')) {
+        } else if (combinedOrderSources.some((o: any) => o.status === 'READY')) {
+          statusStage = 'Ready'
+          statusTone = 'blue'
+        } else if (combinedOrderSources.length > 0 && combinedOrderSources.every((o: any) => o.status === 'SERVED' || o.status === 'COMPLETED')) {
           statusStage = 'Served'
           statusTone = 'emerald'
         } else if (outstanding > 0) {
@@ -1453,15 +1457,9 @@ export function DashboardView() {
 
   const loadedSessionOrders = useMemo(() => {
     if (!selectedSessionId) return []
-    const appOrders = (data?.orders || []).filter(
-      (o: any) => o.tableSessionId === selectedSessionId && o.status !== 'CANCELLED'
-    )
-    if (appOrders.length > 0) return appOrders
-    for (const group of sessions) {
-      const found = (group.sessions || []).find((s: any) => s.id === selectedSessionId)
-      if (found && found.order_rows) return found.order_rows
-    }
-    return []
+    const appOrders = (data?.orders ?? []).filter(o => o.tableSessionId === selectedSessionId)
+    const floor = sessions.flatMap(group => group.sessions ?? []).find(s => s.id === selectedSessionId)
+    return mergeFloorOrders(floor?.order_rows ?? [], appOrders).filter((o: any) => !['CANCELLED', 'REJECTED'].includes(o.status))
   }, [selectedSessionId, data?.orders, sessions])
 
   const modalZones = useMemo(() => {

@@ -5,7 +5,7 @@ import { admin } from "../_shared/db.ts";
 import { evaluatePromo, normalizePromoCode, normalizePromoType } from "../_shared/promo.ts";
 import { hasEffectivePermission, ORDER_STATUS_KEYS } from "../_shared/permissions.ts";
 import { ORDERS_SYNC_REPLAY_MS, workspaceOrderReadScope } from "../_shared/order-read-scope.ts";
-import { readWorkspaceChecks } from "../_shared/workspace-checks.ts";
+import { readWorkspaceChecks, readWorkspaceService, type WorkspaceService } from "../_shared/workspace-checks.ts";
 import { readWorkspaceDinerNumbers } from "../_shared/workspace-diner-numbers.ts";
 import { body, json, preflight, subPath } from "../_shared/http.ts";
 import { resolveOrderUnitPrice } from "../_shared/portions.ts";
@@ -1576,6 +1576,9 @@ async function cancelOrder(req: Request, id: string): Promise<Response> {
     if (msg.includes("ORDER_NOT_FOUND")) {
       return json(req, { error: "Order not found." }, 404);
     }
+    if (msg.includes("SESSION_NOT_ACTIVE")) {
+      return json(req, { error: "This session has ended and its orders cannot be cancelled." }, 409);
+    }
     if (msg.includes("ORDER_ALREADY_SERVED")) {
       return json(req, { error: "This order has already been served and cannot be cancelled." }, 409);
     }
@@ -2456,6 +2459,7 @@ async function sync(req: Request): Promise<Response> {
     startedAt: string;
     endedAt: string | null;
     dinerNumber?: number | null;
+    service?: WorkspaceService;
   }> = {};
   for (const row of sittingRows ?? []) {
     tableSessions[row.id] = {
@@ -2476,12 +2480,17 @@ async function sync(req: Request): Promise<Response> {
     ...Object.values(tableSessions).map(s => s.tableId),
     ...(changedOrders ?? []).map(o => o.table_id),
   ].filter(Boolean))] as string[];
-  const [checks, dinerNumbers, missingSessionsResult] = await Promise.all([
+  const serviceSessionIds = [...new Set([
+    ...Object.values(tableSessions).filter(s => s.status === 'ACTIVE').map(s => s.id),
+    ...missingSessionIds,
+  ])];
+  const [checks, dinerNumbers, missingSessionsResult, service] = await Promise.all([
     readWorkspaceChecks(db, tenantId, checkIds),
     readWorkspaceDinerNumbers(db, tenantId, tableIds),
     missingSessionIds.length
       ? db.from("table_sessions").select("id, table_id, status, created_at, ended_at").eq("tenant_id", tenantId).in("id", missingSessionIds)
       : Promise.resolve({ data: [], error: null }),
+    readWorkspaceService(db, tenantId, serviceSessionIds),
   ]);
   if (missingSessionsResult.error) return json(req, { error: missingSessionsResult.error.message }, 500);
 
@@ -2494,7 +2503,10 @@ async function sync(req: Request): Promise<Response> {
       endedAt: row.ended_at ?? null,
     };
   }
-  for (const s of Object.values(tableSessions)) s.dinerNumber = dinerNumbers[s.id] ?? null;
+  for (const s of Object.values(tableSessions)) {
+    s.dinerNumber = dinerNumbers[s.id] ?? null;
+    if (s.status === 'ACTIVE') s.service = service[s.id];
+  }
 
   const summary = (summaryRow ?? {}) as { revenue?: number; ordersToday?: number; activeOrders?: number };
   const revenue = Number(summary.revenue ?? 0);

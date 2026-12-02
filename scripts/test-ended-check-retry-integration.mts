@@ -167,6 +167,11 @@ const assertWorkspace = async (res: Response) => {
     }
     assert.equal(row.table.qrToken, undefined)
     assert.equal(snapshot.tableSessions[row.tableSessionId].dinerNumber, dinerNumber)
+    const s = snapshot.tableSessions[row.tableSessionId]
+    if (s.status === 'ACTIVE') {
+      assert.ok(s.service.orderCount >= 1)
+      assert.equal(s.service.unservedOrders.filter((o: {id:string}) => o.id === row.id).length, 1)
+    }
   }
 }
 await assertWorkspace(await syncQr())
@@ -258,6 +263,9 @@ for (const status of ['PREPARING', 'READY', 'SERVED']) {
   assert.equal(delta.orders.find((o: {id: string}) => o.id === secondOrder).status, status)
   assert.equal(delta.checks[active.check].allServed, status === 'SERVED')
   assert.equal(delta.checks[active.check].unservedOrders.length, status === 'SERVED' ? 0 : 1)
+  assert.equal(delta.tableSessions[active.session].service.orderCount, 2)
+  assert.equal(delta.tableSessions[active.session].service.unservedOrders.length, status === 'SERVED' ? 0 : 1)
+  assert.equal(delta.tableSessions[sibling.session].service.unservedOrders.length, 0)
   assert.equal(delta.tableSessions[active.session].dinerNumber, 2)
   previousVersion = Date.parse(order.updatedAt)
 }

@@ -84,30 +84,36 @@ export function SessionDetailsDialog({ info, financial, amounts, close, refundRe
 }
 
 export function SessionCancelDialog({ info, eligible, close, confirm }: {
-  info: SessionInfo; eligible: Order[]; close: () => void; confirm: (order: Order, reason: string) => Promise<void>
+  info: SessionInfo; eligible: Order[]; close: () => void; confirm: (orders: readonly Order[], reason: string) => Promise<void>
 }) {
-  const [target, setTarget] = useState(eligible.length === 1 ? eligible[0].id : '')
-  const order = eligible.find(o => o.id === target)
+  const [targets, setTargets] = useState<string[]>(eligible.length === 1 ? [eligible[0].id] : [])
+  const selected = eligible.filter(o => targets.includes(o.id))
+  const order = selected.length === 1 ? selected[0] : undefined
   const [reason, setReason] = useState('')
   const [busy, setBusy] = useState(false)
   const lock = useRef(false)
   return <SessionDialog title="Cancel Order" caption={[info.title, info.area].filter(Boolean).join(' · ')} icon={Trash2} close={close} blocked={busy}>
-    <p className={banner}><strong>Are you sure you want to cancel this order?</strong><br />This order will be removed from the active check. Other orders will not be cancelled.</p>
-    {eligible.length > 1 && <label className="block text-sm font-medium">Order to cancel
-      <select className="mt-1 w-full rounded-md border bg-background p-2" value={target} onChange={e => setTarget(e.target.value)} disabled={busy}>
-        <option value="">Select an order</option>{eligible.map(o => <option key={o.id} value={o.id}>Order #{o.orderNumber}</option>)}
-      </select>
-    </label>}
+    <p className={banner}>Only selected orders will be removed from the active check. Each cancellation is confirmed separately.</p>
+    {(eligible.length > 1 || (eligible.length === 1 && !selected.length)) && <fieldset className="space-y-2 text-sm" disabled={busy}>
+      <legend className="mb-1 font-medium">Orders to cancel</legend>
+      {eligible.map(o => <label key={o.id} className="flex items-center gap-2">
+        <input type="checkbox" checked={targets.includes(o.id)} onChange={e => {
+          const checked = e.target.checked
+          setTargets(prev => checked ? [...prev, o.id] : prev.filter(id => id !== o.id))
+        }} />Order #{o.orderNumber} · {cash(info.symbol, o.total)}
+      </label>)}
+    </fieldset>}
     {order && <><Ticket order={order} info={info} showSubtotal={false} /><dl className="rounded-xl bg-primary/8 text-sm"><Fact label="Order Total (to be cancelled)">{cash(info.symbol, order.total)}</Fact></dl></>}
+    {selected.length > 1 && <dl className="rounded-xl bg-primary/8 text-sm"><Fact label="Selected Order Total">{cash(info.symbol, selected.reduce((total, o) => total + o.total, 0))}</Fact></dl>}
     <fieldset className="space-y-2 text-sm" disabled={busy}><legend className="mb-1 font-medium">Cancellation Reason</legend>
       <div className="flex flex-wrap gap-1.5">{CANCEL_PRESETS.map(preset => <Button size="sm" type="button" key={preset} aria-pressed={reason === preset} variant={reason === preset ? 'default' : 'outline'} onClick={() => setReason(preset)}>{preset}</Button>)}</div>
       <input aria-label="Cancellation reason" className="w-full rounded-lg border bg-background p-2" placeholder="Or specify a custom reason…" value={reason} maxLength={200} onChange={e => setReason(e.target.value)} />
     </fieldset>
     <div className="flex flex-wrap gap-2"><Button variant="outline" className="flex-1" disabled={busy} onClick={close}>Go Back</Button>
-      <Button variant="destructive" className="flex-1" disabled={!order || !reason.trim() || busy} onClick={async () => {
-        if (!order || lock.current) return
+      <Button variant="destructive" className="flex-1" disabled={!selected.length || !reason.trim() || busy} onClick={async () => {
+        if (!selected.length || lock.current) return
         lock.current = true; setBusy(true)
-        try { await confirm(order, reason.trim()); close() } catch { /* existing mutation reports the error */ }
+        try { await confirm(selected, reason.trim()); close() } catch { /* existing mutation reports the error */ }
         finally { lock.current = false; setBusy(false) }
       }}>Confirm Cancellation</Button></div>
   </SessionDialog>

@@ -999,7 +999,8 @@ check("POS Home removes groupCheck fallback, UNSETTLED bleed, and balance-based 
   assert.doesNotMatch(dashboardCode, /groupCheck\?\.status === 'UNSETTLED'/);
   assert.doesNotMatch(dashboardCode, /groupCheck\?\.status === 'PAID'/);
   assert.doesNotMatch(dashboardCode, /Math\.abs\(c\.outstanding - Number\(b\.outstanding\)\) < 0\.01/);
-  assert.match(dashboardCode, /o\.tableSessionId === s\.id && o\.status !== 'CANCELLED' && o\.status !== 'PENDING_ACTIVATION'/);
+  assert.match(dashboardCode, /mergeFloorOrders\(orders, .*filter\(o => o\.tableSessionId === s\.id\)\)/);
+  assert.match(dashboardCode, /sessionOrders\.filter\(.*!\['CANCELLED', 'REJECTED', 'PENDING_ACTIVATION'\]\.includes\(o\.status\)/);
 });
 
 check("POS Home keeps scan-only QR sessions hidden and blocks cancelled/held in pendingBills", () => {

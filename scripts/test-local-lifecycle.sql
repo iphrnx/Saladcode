@@ -13,6 +13,8 @@ declare
   sibling_session uuid;
   other_order uuid;
   result jsonb;
+  ended_pending_order uuid;
+  ended_pending_session uuid;
   qr text;
   sibling_check uuid;
   payment uuid;
@@ -115,6 +117,21 @@ begin
     if sqlerrm not like 'PAYMENT_EXCEEDS_REMAINING_TOTAL:%' then raise; end if;
   end;
   update public.check_payments set status='VOID' where id=payment;
+
+  opened := public.create_order_tx(jsonb_build_object('tenant_id',tenant_fixture,'table_id',table_fixture,
+    'order_type','DINE_IN','items_total',100,'total',100),item);
+  ended_pending_order := (opened->>'order_id')::uuid;
+  ended_pending_session := (opened->>'table_session_id')::uuid;
+  update public.table_sessions set status='ENDED',ended_at=now() where id=ended_pending_session;
+  begin
+    perform public.cancel_order_and_close_sitting(tenant_fixture,ended_pending_order,null,'Must not change history');
+    raise exception 'cancel accepted an unserved order in an ended session';
+  exception when sqlstate 'P0001' then
+    if sqlerrm <> 'SESSION_NOT_ACTIVE' then raise; end if;
+  end;
+  if not exists(select 1 from public.orders where id=ended_pending_order and status='PENDING' and cancelled_at is null) then
+    raise exception 'cancel changed ended session history';
+  end if;
   -- An inconsistent legacy reservation must still fail closed, even when no
   -- succeeded payment remains. No external refund is initiated by cancellation.
   insert into public.restaurant_check_refunds(check_id,payment_id,tenant_id,session_id,attempt_key,actor_id,

@@ -18,9 +18,10 @@ console.log("SittingCard regression checks:");
 
 // 1. Takeaway/Delivery payment & ended viewability
 check(
-  "Takeaway/Delivery routes to onCompletePay when checkId or sessionId exists, else onPay(sitting.latest)",
-  src.includes("if (canPay && (sitting.checkId || sitting.sessionId)) onCompletePay(sitting)") &&
-    src.includes("else if (canPay) onPay(sitting.latest)"),
+  "Checkout opens the named session when present, otherwise the individual order",
+  src.includes("if (canPay) onCompletePay(sitting)") &&
+    src.includes("if (s.checkId || s.sessionId) setPaySitting(s)") &&
+    src.includes("else { setPayOrder(s.latest); setPaymentMethod('CASH') }"),
 );
 check(
   "Primary CTA is not disabled solely for missing tableId on ended sittings",
@@ -44,9 +45,9 @@ check(
     drawerSrc.includes("Accept Order"),
 );
 check(
-  "OrderRow toggles from its preview and keeps a separate Order Details action",
-  src.includes("aria-expanded={expanded}") && src.includes("Order details") &&
-    src.includes("onClick={onOpen}"),
+  "OrderRow toggles from its preview and the session menu retains View Order Details",
+  src.includes("aria-expanded={expanded}") && src.includes("onClick={onToggle}") &&
+    src.includes("onSelect={onView}><Eye /> View Order Details"),
 );
 
 // 3. Inline Prepare / Ready / Serve & 4. RBAC permission matrix
@@ -98,8 +99,8 @@ check(
 
 // 7. Menu actions and scroll bounds
 check(
-  "The session menu gates Bill and Receipt on a confirmed issued bill",
-  /disabled=\{!issued\}[^\n]+View Bill/.test(src) && /disabled=\{!issued\}[^\n]+Print Receipt/.test(src),
+  "The session menu gates View Bill on scoped bill eligibility and Print Receipt on an issued bill",
+  /disabled=\{!canViewBill\}[^\n]+View Bill/.test(src) && /disabled=\{!issued\}[^\n]+Print Receipt/.test(src),
 );
 check(
   "The session order list has bounded vertical scrolling",
@@ -122,19 +123,19 @@ check(
   "SittingCard renders 4-cell session strip and smart serving status labels",
   src.includes("All Items Preparing") &&
   src.includes("to Serve") &&
-  src.includes("All Served") &&
+  src.includes("Service Complete") &&
   src.includes("shortDuration("),
 );
 
-// 13. Active vs Ended card footer actions and All Served indicator
+// 13. Active vs Ended card footer actions and complete service indicator
 check(
   "Active or payable sessions render Complete & Pay and replace with Session Details when ended & paid",
   src.includes("{active || canPay ? 'Complete & Pay' : 'Session Details'}") &&
   src.includes("disabled={active && !canPay}"),
 );
 check(
-  "All Served indicator turns emerald green when sitting.allServed is true",
-  src.includes("sitting.allServed") &&
+  "Service Complete indicator uses the same session-level rule and turns emerald green",
+  src.includes("serviceComplete={sittingServiceComplete(sitting)}") &&
   src.includes("border-emerald-300 bg-emerald-50 text-emerald-800") &&
   src.includes("text-emerald-600 dark:text-emerald-400"),
 );
