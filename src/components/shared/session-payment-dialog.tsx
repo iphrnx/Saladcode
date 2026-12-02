@@ -108,6 +108,12 @@ export function SessionPaymentDialog({
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [activeUnconfirmed, setActiveUnconfirmed] = useState(false)
+  const [billNeedsReopen, setBillNeedsReopen] = useState(false)
+  const newPaymentBlocked = (activeServiceBlocked || billNeedsReopen) && !activeUnconfirmed
+  // The loaded totals predate the new order. Serving it does not refresh
+  // those totals. Keep the old quote disabled but preserve an uncertain retry.
+  if (open && activeServiceBlocked && !billNeedsReopen) setBillNeedsReopen(true)
+  else if (!open && billNeedsReopen) setBillNeedsReopen(false)
   /** One key per attempt: a retry after a dropped connection settles the same
    *  payment rather than taking the money twice. */
   const keyRef = useRef<string>('')
@@ -420,7 +426,7 @@ export function SessionPaymentDialog({
    * For already-settled checks (Due = ₹0): Returns existing settlement and invoice idempotently.
    */
   const pay = async () => {
-    if (!canCollectPayment || busy || loading || loadError || (activeServiceBlocked && !activeUnconfirmed)) return
+    if (!canCollectPayment || busy || loading || loadError || newPaymentBlocked) return
     if (endedCheckOnly) {
       if (!attemptScope || !checkId || !sessionId || endedAttemptBusy.current) return
       let attempt = endedAttempts.current.get(attemptScope)
@@ -656,6 +662,7 @@ export function SessionPaymentDialog({
           )}
 
           {awaitingClosure && <p role="status" className="pr-10 text-sm font-semibold">Payment recorded. Waiting for the session to close. Do not collect again.</p>}
+          {stage !== 'done' && newPaymentBlocked && <p role="status" className="pr-10 text-sm font-semibold">Orders changed. Go back and reopen payment after service is complete to review the current bill.</p>}
           {showSuccess && (
             <div className="text-center pr-9">
               <h2 className="text-[20px] font-extrabold leading-tight tracking-tight text-foreground sm:text-[22px]">
@@ -994,7 +1001,7 @@ export function SessionPaymentDialog({
           {stage === 'pay' && (
             <div className="flex items-center gap-2"><Button variant="outline" onClick={handleClose} disabled={busy}>Go Back</Button><Button
               onClick={() => void pay()}
-              disabled={busy || loading || !totals || Boolean(loadError) || (activeServiceBlocked && !activeUnconfirmed)}
+              disabled={busy || loading || !totals || Boolean(loadError) || newPaymentBlocked}
               className="h-auto min-h-12 min-w-0 flex-1 whitespace-normal rounded-2xl bg-primary py-2 text-sm font-bold text-primary-foreground hover:bg-primary/90"
             >
               {busy || loading ? (
@@ -1044,7 +1051,7 @@ export function SessionPaymentDialog({
                 onClick={() => {
                   void pay()
                 }}
-                disabled={busy || (activeServiceBlocked && !activeUnconfirmed)}
+                disabled={busy || newPaymentBlocked}
                 className="h-11 w-full rounded-xl bg-primary text-[14.5px] font-semibold text-primary-foreground shadow-md shadow-primary/20 hover:bg-primary/90 cursor-pointer"
               >
                 {busy ? <Loader2 className="mr-2 size-4.5 animate-spin" /> : <RotateCw className="mr-2 size-4" />}

@@ -45,7 +45,13 @@ if (addTest) {
 const refresh=async()=>{};
 const menuItems=[{id:'ice',name:'Ice Cream',available:true,price:100,rating:0,reviewCount:0}];
 let rows=orders;
-if (batchCancel) rows=[...orders,{...orders[0],id:'batch-second',orderNumber:902,status:'READY'}];
+if (batchCancel) {
+  rows=[...orders,{...orders[0],id:'batch-second',orderNumber:902,status:'READY'}];
+  window.serveCancellationTicket=()=>{
+    rows=rows.map(row=>row.id==='active'?{...row,status:'SERVED'}:row);
+    listeners.forEach(listener=>listener());
+  };
+}
 const listeners=new Set();
 const subscribe=listener=>{listeners.add(listener);return ()=>listeners.delete(listener);};
 const getRows=()=>rows;
@@ -506,6 +512,20 @@ try {
     await wait(() => js(`!document.querySelector('[role=dialog]')`))
     assert.deepEqual(await js(`window.fixtureRequests.map(r=>r.path).filter(p=>p.endsWith('/cancel')).sort()`), ['/api/orders/active/cancel','/api/orders/batch-second/cancel'])
     console.log('PASS multi-ticket cancellation uses only the selected independent session and sends one request per ticket')
+    await cdp('Page.reload')
+    await openMenu()
+    await click(textTarget('[role=menuitem]', 'Cancel Order'))
+    const selectOrder = (number: number) => `Array.from(document.querySelectorAll('[role=dialog] label')).find(x=>x.textContent.includes('Order #${number}'))?.querySelector('input')`
+    await click(selectOrder(746))
+    await js('window.serveCancellationTicket()')
+    await wait(() => js(`!${selectOrder(746)}`))
+    assert.equal(await js(`Boolean(${selectOrder(902)})`), true, 'Remaining eligible ticket must stay selectable after a live status change')
+    await click(selectOrder(902))
+    await click(`document.querySelector('[role=dialog] button[aria-pressed="false"]')`)
+    await click(textTarget('[role=dialog] button', 'Confirm Cancellation'))
+    await wait(() => js(`!document.querySelector('[role=dialog]')`))
+    assert.deepEqual(await js(`window.fixtureRequests.map(r=>r.path).filter(p=>p.endsWith('/cancel'))`), ['/api/orders/batch-second/cancel'])
+    console.log('PASS cancellation selection reconciles when another client serves the selected ticket')
   } else if (process.env.TEST_VIEW_BILL === '1') {
     await cdp('Page.navigate', {url:`http://127.0.0.1:${addr.port}/?checkout&view-bill`})
     const menu = '[role=menuitem]'
@@ -571,15 +591,15 @@ try {
     await wait(() => js(`${confirmPayment} && !${confirmPayment}.disabled`))
     await js('window.checkoutSync({extra:"hidden"})')
     await wait(() => js(`${confirmPayment}?.disabled`))
-    await click(textTarget('[role=dialog] button','Go Back'))
     await wait(() => js(`${pay}?.disabled`))
     assert.equal(await text('active','[data-serve-chip]'), 'Service Pending')
     await js('window.checkoutSync({extra:"PENDING"})')
     await wait(() => js(`Boolean(document.querySelector('[data-order-row="extra"]'))`))
     assert.equal(await js(`${pay}.disabled`), true)
     await js('window.checkoutSync({extra:"SERVED"})')
-    await wait(() => js(`${pay} && !${pay}.disabled`))
-    assert.equal(await text('active','[data-serve-chip]'), 'Service Complete')
+    await wait(async () => (await text('active','[data-serve-chip]')) === 'Service Complete')
+    assert.equal(await js(`${confirmPayment}?.disabled`), true, 'Do not confirm against the bill loaded before the new order')
+    await click(textTarget('[role=dialog] button','Go Back'))
     await cdp('Page.reload')
     await wait(() => js(`${pay} && !${pay}.disabled`))
     assert.equal(await text('active','h3'), 'Table 4 · Diner 1')

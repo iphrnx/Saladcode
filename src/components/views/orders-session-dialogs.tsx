@@ -94,7 +94,7 @@ export function SessionCancelDialog({ info, eligible, close, confirm }: {
   const lock = useRef(false)
   return <SessionDialog title="Cancel Order" caption={[info.title, info.area].filter(Boolean).join(' · ')} icon={Trash2} close={close} blocked={busy}>
     <p className={banner}>Only selected orders will be removed from the active check. Each cancellation is confirmed separately.</p>
-    {eligible.length > 1 && <fieldset className="space-y-2 text-sm" disabled={busy}>
+    {(eligible.length > 1 || (eligible.length === 1 && !selected.length)) && <fieldset className="space-y-2 text-sm" disabled={busy}>
       <legend className="mb-1 font-medium">Orders to cancel</legend>
       {eligible.map(o => <label key={o.id} className="flex items-center gap-2">
         <input type="checkbox" checked={targets.includes(o.id)} onChange={e => {
