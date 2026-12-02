@@ -1881,6 +1881,7 @@ async function update(req: Request, id: string | null): Promise<Response> {
         p_tenant: g.session.tenantId, p_order: id, p_kot: kot, p_target: target,
       });
       if (error) {
+        if (error.code === "55P03") return json(req, { error: "The order is being updated. Try again from its current status.", code: "order_busy" }, 409);
         if (error.message === "KOT_ORDER_NOT_FOUND") return json(req, { error: "Kitchen ticket not found." }, 404);
         if (error.message === "SESSION_NOT_ACTIVE") return json(req, { error: "That table session has already ended.", code: "session_ended" }, 409);
         if (error.message === "INVALID_KOT_TRANSITION") return json(req, { error: "Kitchen ticket status changed. Try again from its current status." }, 409);

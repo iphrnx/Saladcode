@@ -1,7 +1,7 @@
 // Run via TEST_ENDED_CHECK_RETRY=1 bash scripts/test-launch-migrations-local.sh upgrade
 // Real Bill handler and PostgREST/RPCs on a disposable DB. Only auth, delivery and broadcasts are fixtures.
 import assert from 'node:assert/strict'
-import { execFile, execFileSync } from 'node:child_process'
+import { execFile, execFileSync, spawn } from 'node:child_process'
 import { createHmac, randomUUID } from 'node:crypto'
 import { promisify } from 'node:util'
 import { runInNewContext } from 'node:vm'
@@ -620,3 +620,33 @@ assert.equal((await serveKot(2)).status, 200)
 assert.equal(sql(`select updated_at from public.orders where id='${kotOrder}'`), versionAfterServing)
 assert.equal(sql(`select status from public.order_items where order_id='${kotOrder}' and name='Cancelled line'`), 'CANCELLED')
 console.log('PASS KOT Edge/PostgREST: parent failure rolls back items, concurrent service derives the parent, and retry is idempotent')
+
+// Hold the row at the point where checkout has updated the order but not yet
+// ended the session. A KOT retry must not wait on it while holding the session.
+const checkout = spawn('docker', ['exec', '-i', container, 'psql', '-U', 'postgres', '-XqAt', '-v', 'ON_ERROR_STOP=1'], { stdio: ['pipe', 'pipe', 'inherit'] })
+const checkoutClosed = new Promise<number | null>(resolve => checkout.once('close', resolve))
+try {
+  const locked = new Promise<void>((resolve, reject) => {
+    let output = ''
+    checkout.stdout.on('data', chunk => {
+      output += chunk.toString()
+      if (output.includes('checkout_order_locked\n')) resolve()
+    })
+    checkout.once('error', reject)
+    checkout.once('close', () => reject(new Error('Checkout lock fixture exited before locking the order')))
+  })
+  checkout.stdin.write(`begin; set local idle_in_transaction_session_timeout='12s'; select 1 from public.orders where id='${kotOrder}' for update;\n\\echo checkout_order_locked\n`)
+  await locked
+  const busy = await serveKot(2)
+  assert.equal(busy.status, 409, await busy.clone().text())
+  assert.equal((await busy.json()).code, 'order_busy')
+  checkout.stdin.end(`select public.settle_check_cash_tx('${tenant}','${kotSitting.check}',null,'kot-checkout-lock-test',null);\ncommit;\n`)
+  assert.equal(await checkoutClosed, 0)
+} finally {
+  if (!checkout.stdin.destroyed && !checkout.stdin.writableEnded) checkout.stdin.end('rollback;\n')
+  await checkoutClosed
+}
+assert.equal(snapshot(kotSitting.check).status, 'PAID')
+assert.equal(snapshot(kotSitting.check).session, 'ENDED')
+assert.equal(snapshot(kotSitting.check).ledger.length, 1)
+console.log('PASS KOT/checkout lock conflict returns 409 without deadlocking payment or duplicating settlement')

@@ -43,7 +43,9 @@ begin
     select status into v_session_status from public.table_sessions
       where id = v_session and tenant_id = p_tenant for update;
   end if;
-  select * into v_order from public.orders where id = p_order and tenant_id = p_tenant for update;
+  -- Checkout locks orders before ending the session. Once we hold the
+  -- session lock, never wait for an order row already locked by checkout.
+  select * into v_order from public.orders where id = p_order and tenant_id = p_tenant for update nowait;
   if not found then raise exception 'KOT_ORDER_NOT_FOUND'; end if;
   if v_order.table_session_id is distinct from v_session then raise exception 'INVALID_KOT_TRANSITION'; end if;
   if v_session is not null and v_session_status is distinct from 'ACTIVE' then
