@@ -351,12 +351,14 @@ serve(async (req: Request) => {
       }
     }
 
-    // C. Query settled orders in the window
+    // Standalone tickets use their own settlement date; checked tickets use
+    // the check's authoritative settlement, even if ticket timestamps differ.
     const paidAtOrders = await fetchAllPages<any>(async (from, to) => {
       return await db
         .from("orders")
         .select("id, order_number, order_type, table_id, table_session_id, check_id, status, payment_status, items_total, discount, promo_code, tax, service_charge, total, paid_at, completed_at, created_at, served_by_id, payment_method, location_id, items:order_items(id, menu_item_id, name, price, quantity)")
         .eq("tenant_id", tenantId)
+        .is("check_id", null)
         .neq("status", "CANCELLED")
         .neq("status", "REJECTED")
         .neq("payment_status", "REFUNDED")
@@ -368,33 +370,33 @@ serve(async (req: Request) => {
         .range(from, to);
     });
 
-    // Also include orders linked to closed checks where paid_at was null
-    let extraOrders: any[] = [];
-    if (candidateCheckIds.length > 0) {
-      for (let i = 0; i < candidateCheckIds.length; i += 100) {
-        const chunk = candidateCheckIds.slice(i, i + 100);
+    const settledCheckIds = candidateEvents.flatMap((event) =>
+      event.checkId && event.settledAt >= winStart && event.settledAt < winEnd ? [event.checkId] : []
+    );
+    const checkedOrders: any[] = [];
+    if (settledCheckIds.length > 0) {
+      for (let i = 0; i < settledCheckIds.length; i += 100) {
+        const chunk = settledCheckIds.slice(i, i + 100);
         const chunkOrders = await fetchAllPages<any>(async (from, to) => {
           return await db
             .from("orders")
             .select("id, order_number, order_type, table_id, table_session_id, check_id, status, payment_status, items_total, discount, promo_code, tax, service_charge, total, paid_at, completed_at, created_at, served_by_id, payment_method, location_id, items:order_items(id, menu_item_id, name, price, quantity)")
             .eq("tenant_id", tenantId)
-            .neq("status", "CANCELLED")
-            .neq("status", "REJECTED")
+            .in("status", ["SERVED", "COMPLETED"])
             .neq("payment_status", "REFUNDED")
             .neq("payment_status", "refunded")
-            .is("paid_at", null)
             .in("check_id", chunk)
             .order("created_at", { ascending: true })
             .order("id", { ascending: true })
             .range(from, to);
         });
-        extraOrders.push(...chunkOrders);
+        checkedOrders.push(...chunkOrders);
       }
     }
 
     const orderMap = new Map<string, any>();
     for (const o of paidAtOrders) orderMap.set(o.id, o);
-    for (const o of extraOrders) {
+    for (const o of checkedOrders) {
       if (!orderMap.has(o.id)) orderMap.set(o.id, o);
     }
     const allWindowOrders = Array.from(orderMap.values());
