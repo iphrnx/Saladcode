@@ -1,7 +1,7 @@
 // Run via TEST_ENDED_CHECK_RETRY=1 bash scripts/test-launch-migrations-local.sh upgrade
 // Real Bill handler and PostgREST/RPCs on a disposable DB. Only auth, delivery and broadcasts are fixtures.
 import assert from 'node:assert/strict'
-import { execFile, execFileSync } from 'node:child_process'
+import { execFile, execFileSync, spawn } from 'node:child_process'
 import { createHmac, randomUUID } from 'node:crypto'
 import { promisify } from 'node:util'
 import { runInNewContext } from 'node:vm'
@@ -180,6 +180,7 @@ actorTenant = otherTenant
 assert.equal((await (await syncQr()).json()).orders.some((o: {tableId: string}) => o.tableId === qrTable), false)
 actorTenant = tenant
 console.log('PASS QR/POS metadata: first, held and repeat orders, bootstrap/delta parity, per-session checks, tenant and capability isolation')
+
 
 // Simulate a disconnected workspace whose backlog contains more than one page
 // at an identical Postgres timestamp, including fractional seconds.
@@ -594,3 +595,58 @@ if (!baseline) {
   }
   console.log('PASS applied mixed rates despite settings change, owner-only concurrent recovery, and retryable required-query failures')
 }
+
+// This additional sitting must not affect the earlier fixed diner numbering.
+actorTenant = tenant
+const kotSitting = newCheck(false, 20)
+const kotOrder = sql(`select id from public.orders where check_id='${kotSitting.check}'`)
+sql(`update public.orders set status='READY' where id='${kotOrder}';
+  insert into public.order_items(order_id,name,price,quantity,status,kot_number) values
+    ('${kotOrder}','First KOT',10,1,'SERVED',1),('${kotOrder}','Second KOT',10,1,'READY',2),('${kotOrder}','Cancelled line',0,1,'CANCELLED',2);
+  alter table public.orders add constraint reject_kot_parent_for_test check(id <> '${kotOrder}' or status <> 'SERVED') not valid`)
+const serveKot = (kotNumber: number) => ordersRoute(new Request(`${rest}/functions/v1/orders/${kotOrder}`, {
+  method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ status: 'SERVED', kotNumber }),
+}))
+assert.equal((await serveKot(2)).status, 500)
+assert.equal(sql(`select status from public.order_items where order_id='${kotOrder}' and name='Second KOT'`), 'READY')
+sql(`alter table public.orders drop constraint reject_kot_parent_for_test;
+  update public.order_items set status='READY' where order_id='${kotOrder}' and kot_number=1`)
+const servedTickets = await Promise.all([serveKot(1), serveKot(2)])
+for (const res of servedTickets) assert.equal(res.status, 200, await res.clone().text())
+assert.equal(sql(`select status from public.orders where id='${kotOrder}'`), 'SERVED')
+assert.equal((await readWorkspaceChecks(db, tenant, [kotSitting.check]))[kotSitting.check].allServed, true)
+const versionAfterServing = sql(`select updated_at from public.orders where id='${kotOrder}'`)
+assert.equal((await serveKot(2)).status, 200)
+assert.equal(sql(`select updated_at from public.orders where id='${kotOrder}'`), versionAfterServing)
+assert.equal(sql(`select status from public.order_items where order_id='${kotOrder}' and name='Cancelled line'`), 'CANCELLED')
+console.log('PASS KOT Edge/PostgREST: parent failure rolls back items, concurrent service derives the parent, and retry is idempotent')
+
+// Hold the row at the point where checkout has updated the order but not yet
+// ended the session. A KOT retry must not wait on it while holding the session.
+const checkout = spawn('docker', ['exec', '-i', container, 'psql', '-U', 'postgres', '-XqAt', '-v', 'ON_ERROR_STOP=1'], { stdio: ['pipe', 'pipe', 'inherit'] })
+const checkoutClosed = new Promise<number | null>(resolve => checkout.once('close', resolve))
+try {
+  const locked = new Promise<void>((resolve, reject) => {
+    let output = ''
+    checkout.stdout.on('data', chunk => {
+      output += chunk.toString()
+      if (output.includes('checkout_order_locked\n')) resolve()
+    })
+    checkout.once('error', reject)
+    checkout.once('close', () => reject(new Error('Checkout lock fixture exited before locking the order')))
+  })
+  checkout.stdin.write(`begin; set local idle_in_transaction_session_timeout='12s'; select 1 from public.orders where id='${kotOrder}' for update;\n\\echo checkout_order_locked\n`)
+  await locked
+  const busy = await serveKot(2)
+  assert.equal(busy.status, 409, await busy.clone().text())
+  assert.equal((await busy.json()).code, 'order_busy')
+  checkout.stdin.end(`select public.settle_check_cash_tx('${tenant}','${kotSitting.check}',null,'kot-checkout-lock-test',null);\ncommit;\n`)
+  assert.equal(await checkoutClosed, 0)
+} finally {
+  if (!checkout.stdin.destroyed && !checkout.stdin.writableEnded) checkout.stdin.end('rollback;\n')
+  await checkoutClosed
+}
+assert.equal(snapshot(kotSitting.check).status, 'PAID')
+assert.equal(snapshot(kotSitting.check).session, 'ENDED')
+assert.equal(snapshot(kotSitting.check).ledger.length, 1)
+console.log('PASS KOT/checkout lock conflict returns 409 without deadlocking payment or duplicating settlement')

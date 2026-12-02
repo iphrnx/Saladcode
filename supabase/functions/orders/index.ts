@@ -1664,6 +1664,11 @@ async function update(req: Request, id: string | null): Promise<Response> {
   if (wantsEdit && !hasEffectivePermission(perms, "orders.edit")) {
     return refuse("orders.edit");
   }
+  const kot = b.kotNumber;
+  if (kot !== undefined && (!Number.isInteger(kot) || kot < 1 || kot > 2147483647 ||
+      wantsPayment || wantsEdit || !["PREPARING", "READY", "SERVED", "COMPLETED"].includes(String(b.status).toUpperCase()))) {
+    return json(req, { error: "Invalid kitchen ticket transition." }, 400);
+  }
   // An empty no-write request still has to belong to someone who may read.
   if (
     b.status === undefined && !wantsPayment && !wantsEdit &&
@@ -1871,28 +1876,28 @@ async function update(req: Request, id: string | null): Promise<Response> {
       }
     }
 
-    if (b.kotNumber) {
-      await db
-        .from("order_items")
-        .update({ status: target })
-        .eq("order_id", id)
-        .eq("kot_number", Number(b.kotNumber));
+    if (kot !== undefined) {
+      const { error } = await db.rpc("advance_order_kot", {
+        p_tenant: g.session.tenantId, p_order: id, p_kot: kot, p_target: target,
+      });
+      if (error) {
+        if (error.code === "55P03") return json(req, { error: "The order is being updated. Try again from its current status.", code: "order_busy" }, 409);
+        if (error.message === "KOT_ORDER_NOT_FOUND") return json(req, { error: "Kitchen ticket not found." }, 404);
+        if (error.message === "SESSION_NOT_ACTIVE") return json(req, { error: "That table session has already ended.", code: "session_ended" }, 409);
+        if (error.message === "INVALID_KOT_TRANSITION") return json(req, { error: "Kitchen ticket status changed. Try again from its current status." }, 409);
+        return json(req, { error: "Could not update the kitchen ticket." }, 500);
+      }
 
-      const { data: allItems } = await db
-        .from("order_items")
-        .select("status")
-        .eq("order_id", id);
-
-      const statuses = (allItems ?? []).map((i) => i.status);
-      let aggregate = target;
-      if (statuses.includes("PENDING")) aggregate = "PENDING";
-      else if (statuses.includes("PREPARING")) aggregate = "PREPARING";
-      else if (statuses.includes("READY")) aggregate = "READY";
-      else if (statuses.length > 0 && statuses.every((s) => s === "SERVED")) aggregate = "SERVED";
-      else if (statuses.length > 0 && statuses.every((s) => s === "COMPLETED")) aggregate = "COMPLETED";
-
-      data.status = aggregate;
-      data.updated_at = new Date().toISOString();
+      const { data: fresh, error: readError } = await db.from("orders").select(ORDER_SELECT)
+        .eq("id", id).eq("tenant_id", g.session.tenantId).single();
+      if (readError || !fresh) return json(req, { error: "Could not confirm the kitchen ticket update." }, 503);
+      const order = mapOrder(fresh);
+      await publishOrderEvent({ type: "ORDER_UPDATED", tenantId: order.tenantId, order, sessionToken: await sessionTokenFor(order) });
+      if (target === "COMPLETED" && order.status === "COMPLETED") {
+        const failure = await closeCompletedSitting(req, db, order);
+        if (failure) return failure;
+      }
+      return json(req, order);
     } else if (target !== current.status) {
       if (!(NEXT[current.status] ?? []).includes(target)) {
         return json(
@@ -2001,7 +2006,10 @@ async function update(req: Request, id: string | null): Promise<Response> {
     .update(data)
     .eq("id", id)
     .eq("tenant_id", g.session.tenantId); // tenant scoping — see header
-  if (statusGuarded) query = query.eq("status", current.status);
+  if (statusGuarded) {
+    query = query.eq("status", current.status);
+    if (current.updated_at) query = query.eq("updated_at", current.updated_at);
+  }
   const { data: updated, error: updateError } = await query.select(ORDER_SELECT).single();
 
   if (updateError || !updated) {
