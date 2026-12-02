@@ -7,6 +7,7 @@ type WorkspaceCheck = {
   orderCount: number;
   allServed: boolean;
   unservedOrders: { id: string; updatedAt: string }[];
+  viewBillScopeValid?: boolean;
   status: string;
   invoiceNumber: string | null;
   closedAt: string | null;
@@ -38,6 +39,32 @@ export async function readWorkspaceChecks(db: ReturnType<typeof admin>, tenantId
         tax: paid ? Number(c.tax ?? 0) : 0, serviceCharge: paid ? Number(c.service_charge ?? 0) : 0,
         total: paid ? Number(c.total ?? 0) : 0, paid: paid ? Number(c.paid_total ?? 0) : 0, outstanding: 0,
       };
+    }
+    // Check all session membership, not just orders on the check or on the board.
+    // A legacy unlinked order or a second check must not be silently omitted.
+    const sessionChecks = new Map<string, string[]>();
+    for (const c of result.data ?? []) {
+      const session = c.session_id ?? c.anchor_session_id;
+      if (!session || (c.anchor_session_id && c.anchor_session_id !== session)) continue;
+      const ids = sessionChecks.get(session) ?? [];
+      ids.push(c.id);
+      sessionChecks.set(session, ids);
+      checks[c.id].viewBillScopeValid = true;
+    }
+    for (let after = ''; sessionChecks.size;) {
+      let query = db.from('orders').select('id,table_session_id,check_id')
+        .eq('tenant_id', tenantId).in('table_session_id', [...sessionChecks.keys()])
+        .not('status', 'in', '(CANCELLED,REJECTED)').order('id').limit(pageSize);
+      if (after) query = query.gt('id', after);
+      const { data, error } = await query;
+      if (error) throw error;
+      for (const row of data ?? []) {
+        for (const id of sessionChecks.get(row.table_session_id) ?? []) {
+          if (id !== row.check_id) checks[id].viewBillScopeValid = false;
+        }
+      }
+      if (!data || data.length < pageSize) break;
+      after = data[data.length - 1].id;
     }
     let ordersDone = false, paymentsDone = false;
     for (let offset = 0; !ordersDone || !paymentsDone; offset += pageSize) {
@@ -76,6 +103,7 @@ export async function readWorkspaceChecks(db: ReturnType<typeof admin>, tenantId
     }
   }
   for (const c of Object.values(checks)) {
+    if (c.orderSessionIds.some(id => id !== (c.sessionId ?? c.anchorSessionId))) c.viewBillScopeValid = false;
     c.subtotal = +c.subtotal.toFixed(2);
     c.tax = +c.tax.toFixed(2);
     c.serviceCharge = +c.serviceCharge.toFixed(2);
