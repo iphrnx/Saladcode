@@ -16,6 +16,12 @@ declare
   qr text;
   sibling_check uuid;
   payment uuid;
+  legacy_session uuid;
+  legacy_check uuid;
+  legacy_order uuid;
+  order_snapshot jsonb;
+  check_snapshot jsonb;
+  session_snapshot jsonb;
   opened jsonb;
   item jsonb;
 begin
@@ -57,6 +63,48 @@ begin
      or (public.start_table_session(qr,'cancellation-fixture-device')->>'session_id')::uuid is not distinct from cancelled_session then
     raise exception 'cancellation replay, same-device restart, or sibling isolation failed';
   end if;
+
+  -- Reproduce the production shape using the old cancellation entry point,
+  -- then rehearse the narrowly approved replay of the existing wrapper.
+  opened := public.create_order_tx(jsonb_build_object('tenant_id',tenant_fixture,'table_id',table_fixture,
+    'order_type','DINE_IN','items_total',100,'total',100),item);
+  legacy_session := (opened->>'table_session_id')::uuid;
+  legacy_check := (opened->>'check_id')::uuid;
+  legacy_order := (opened->>'order_id')::uuid;
+  perform public.cancel_order_tx(tenant_fixture,legacy_order,null,'Original cancellation');
+  select to_jsonb(o) into strict order_snapshot from public.orders o where id=legacy_order and status='CANCELLED';
+  select to_jsonb(c) into strict check_snapshot from public.table_checks c where id=legacy_check and status='OPEN' and total=0;
+  select to_jsonb(s) into strict session_snapshot from public.table_sessions s where id=legacy_session and status='ACTIVE';
+  begin
+    result := public.cancel_order_and_close_sitting(tenant_fixture,legacy_order,null,'Reconciliation fixture');
+    if (result->>'already_cancelled') is distinct from 'true' or not (result ? 'session_ended_at') then
+      raise exception 'historical closure failed';
+    end if;
+    raise exception using errcode='ZX001',message='Simulated operator rollback';
+  exception when sqlstate 'ZX001' then null;
+  end;
+  if (select to_jsonb(c) from public.table_checks c where id=legacy_check) is distinct from check_snapshot
+     or (select to_jsonb(s) from public.table_sessions s where id=legacy_session) is distinct from session_snapshot then
+    raise exception 'rolling back historical closure changed persisted state';
+  end if;
+  result := public.cancel_order_and_close_sitting(tenant_fixture,legacy_order,null,'Reconciliation fixture');
+  if not exists(select 1 from public.table_sessions where id=legacy_session and status='ENDED'
+       and ended_at=(result->>'session_ended_at')::timestamptz)
+     or not exists(select 1 from public.table_checks where id=legacy_check and status='VOID' and invoice_number is null)
+     or exists(select 1 from public.check_payments where check_id=legacy_check)
+     or (select to_jsonb(o) from public.orders o where id=legacy_order) is distinct from order_snapshot then
+    raise exception 'historical reconciliation altered evidence or failed to close the exact check/session';
+  end if;
+  select to_jsonb(c) into strict check_snapshot from public.table_checks c where id=legacy_check;
+  select to_jsonb(s) into strict session_snapshot from public.table_sessions s where id=legacy_session;
+  result := public.cancel_order_and_close_sitting(tenant_fixture,legacy_order,null,'Reconciliation retry');
+  if (result->>'already_cancelled') is distinct from 'true' or result ? 'session_ended_at'
+     or (select to_jsonb(c) from public.table_checks c where id=legacy_check) is distinct from check_snapshot
+     or (select to_jsonb(s) from public.table_sessions s where id=legacy_session) is distinct from session_snapshot then
+    raise exception 'historical reconciliation retry changed closed state';
+  end if;
+  raise notice 'PASS historical cancelled-only reconciliation, evidence preservation, transaction rollback and idempotent retry';
+
   select id into other_order from public.orders where table_session_id=sibling_session;
   insert into public.check_payments(tenant_id,check_id,amount,method,idempotency_key)
     values(tenant_fixture,sibling_check,10,'CASH','cancellation-payment-fixture') returning id into payment;

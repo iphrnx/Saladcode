@@ -42,16 +42,20 @@ const refundRows = [
   { tenant_id: 'fixture', check_id: 'pending-check', method: 'UPI', amount: 50, tax: 2, location_id: 'east', returned_at: null },
   { tenant_id: 'other-tenant', check_id: 'other-check', method: 'CASH', amount: 222, tax: 20, location_id: 'east', returned_at: '2026-11-28T11:00:00.000Z' },
 ]
+const checks: Row[] = []
+const payments: Row[] = []
 let reporting = false
 const fixture = {
   route: null as null | ((req: Request) => Promise<Response>),
   db: { from(table: string) {
     if (!reporting) assert.equal(table, 'settings', 'invalid dates should be rejected before loading analytics')
-    let rows: Row[] = table === 'orders' ? orders.slice() : table === 'restaurant_check_refunds' ? refundRows.slice() : []
+    let rows: Row[] = table === 'orders' ? orders.slice() : table === 'restaurant_check_refunds' ? refundRows.slice()
+      : table === 'table_checks' ? checks.slice() : table === 'check_payments' ? payments.slice() : []
     const q = {
       select: () => q, order: () => q, limit: () => q,
       eq: (key: string, value: unknown) => { rows = rows.filter(row => row[key] === value); return q },
       neq: (key: string, value: unknown) => { rows = rows.filter(row => row[key] !== value); return q },
+      is: (key: string, value: unknown) => { rows = rows.filter(row => (row[key] ?? null) === value); return q },
       in: (key: string, values: unknown[]) => { rows = rows.filter(row => values.includes(row[key])); return q },
       gte: (key: string, value: string) => { rows = rows.filter(row => typeof row[key] === 'string' && new Date(String(row[key])) >= new Date(value)); return q },
       lt: (key: string, value: string) => { rows = rows.filter(row => typeof row[key] === 'string' && new Date(String(row[key])) < new Date(value)); return q },
@@ -110,3 +114,27 @@ assert.equal(following.netRevenueAfterRestaurantRefunds, -2)
 assert.equal(following.restaurantRefundTax, 5)
 assert.equal(following.discountsAndRefunds.trend[0].refunds, 100)
 console.log('PASS confirmed refunds are separate adjustments in the return period; pending and other-tenant refunds never affect totals')
+
+// The first partial payment is recorded before local midnight, the balance
+// exactly at midnight. Every ticket belongs to the check's settlement day.
+checks.push({ id: 'multi-ticket-check', tenant_id: 'fixture', status: 'PAID', total: 150, paid_total: 150,
+  location_id: 'east', closed_at: '2026-12-01T18:30:00Z' })
+payments.push(
+  { id: 'partial', tenant_id: 'fixture', check_id: 'multi-ticket-check', status: 'SUCCEEDED', amount: 60, method: 'CASH', created_at: '2026-12-01T18:29:59.999Z' },
+  { id: 'balance', tenant_id: 'fixture', check_id: 'multi-ticket-check', status: 'SUCCEEDED', amount: 90, method: 'UPI', created_at: '2026-12-01T18:30:00Z' },
+)
+orders.push(
+  { ...order('partial-day-ticket', '2026-12-01T18:29:59.999Z', 60, 'CASH'), check_id: 'multi-ticket-check', tax: 5, items_total: 55 },
+  { ...order('settlement-day-ticket', '2026-12-01T18:30:00Z', 90, 'UPI'), check_id: 'multi-ticket-check', tax: 5, items_total: 85 },
+  { ...order('held-ticket', '2026-12-01T18:30:00Z', 999, 'UPI'), check_id: 'multi-ticket-check', status: 'PENDING_ACTIVATION' },
+  { ...order('other-tenant-ticket', '2026-12-01T18:30:00Z', 999, 'UPI'), check_id: 'multi-ticket-check', tenant_id: 'other-tenant' },
+)
+const settled = await (await fixture.route(new Request('http://127.0.0.1/analytics?from=2026-12-02&to=2026-12-02&location_id=east'))).json()
+assert.equal(settled.totalRevenue, 150)
+assert.equal(settled.totalOrders, 2)
+assert.equal(settled.netSales, 140)
+assert.equal(settled.taxCollected, 10)
+assert.equal(settled.paymentMethods.upi.amount, 150)
+assert.equal(settled.previousPeriod.totalRevenue, 0)
+assert.equal(settled.previousPeriod.totalOrders, 0)
+console.log('PASS all tickets share the check settlement day, excluding held and out-of-tenant rows without double counting')
