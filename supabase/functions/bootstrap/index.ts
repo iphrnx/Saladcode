@@ -3,7 +3,7 @@ import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { guard } from "../_shared/auth.ts";
 import { hasEffectivePermission } from "../_shared/permissions.ts";
 import { ORDERS_SYNC_REPLAY_MS, workspaceOrderReadScope } from "../_shared/order-read-scope.ts";
-import { readWorkspaceChecks } from "../_shared/workspace-checks.ts";
+import { readWorkspaceChecks, readWorkspaceService, type WorkspaceService } from "../_shared/workspace-checks.ts";
 import { readWorkspaceDinerNumbers } from "../_shared/workspace-diner-numbers.ts";
 import { securityTopic, staffTopic } from "../_shared/realtime.ts";
 import { admin } from "../_shared/db.ts";
@@ -256,6 +256,7 @@ Deno.serve(async (req: Request) => {
       startedAt: string;
       endedAt: string | null;
       dinerNumber?: number | null;
+      service?: WorkspaceService;
     }> = {};
     for (const row of (tableSessionsRes as any)?.data ?? []) {
       tableSessions[row.id] = {
@@ -302,11 +303,15 @@ Deno.serve(async (req: Request) => {
     ])] as string[];
 
     const tableIds = [...new Set(Object.values(tableSessions).map(s => s.tableId).filter(Boolean))];
-    const [checks, dinerNumbers] = await Promise.all([
+    const [checks, dinerNumbers, service] = await Promise.all([
       readWorkspaceChecks(db, tenantId, bootstrapCheckIds),
       canSeeOrders ? readWorkspaceDinerNumbers(db, tenantId, tableIds) : {},
+      canSeeOrders ? readWorkspaceService(db, tenantId, Object.values(tableSessions).filter(s => s.status === 'ACTIVE').map(s => s.id)) : {},
     ]);
-    for (const s of Object.values(tableSessions)) s.dinerNumber = dinerNumbers[s.id] ?? null;
+    for (const s of Object.values(tableSessions)) {
+      s.dinerNumber = dinerNumbers[s.id] ?? null;
+      s.service = service[s.id];
+    }
 
 
     // A staff session is identified by `guard()`; fetch the extra staff fields

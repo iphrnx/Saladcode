@@ -8,6 +8,7 @@ import { SessionDetailsDialog, SessionCancelDialog, SessionRefundDialog } from '
 import { cn } from '@/lib/utils'
 import { useT } from '@/lib/i18n'
 import { canCollectEndedCheck, completedOrderForSettlementRetry, sittingBillAmounts } from '@/lib/sitting-bill'
+import { serviceIsComplete } from '@/lib/order-service'
 import { SessionPaymentDialog } from '@/components/shared/session-payment-dialog'
 import { SessionOrdersDrawer } from '@/components/shared/session-orders-drawer'
 import { OrderDetailDrawer } from '@/components/shared/order-detail-drawer'
@@ -539,15 +540,21 @@ export function OrdersView() {
     if (check?.allServed === true) return true
     // A confirmed newer row may clear a known blocker before the next delta.
     // Unseen orders and unversioned/legacy summaries cannot be overridden.
-    return Boolean(check?.unservedOrders?.length && check.unservedOrders.every(blocker => {
-      const order = s.orders.find(o => o.id === blocker.id && o.checkId === s.checkId)
-      return order && ['SERVED', 'COMPLETED'].includes(order.status) &&
-        Date.parse(order.updatedAt ?? '') > Date.parse(blocker.updatedAt)
-    }))
+    return Boolean(check?.unservedOrders?.length && serviceIsComplete(
+      { orderCount: check.orderCount, unservedOrders: check.unservedOrders },
+      s.orders.filter(o => o.checkId === s.checkId),
+    ))
+  }
+  const sittingServiceComplete = (s: Sitting) => {
+    const service = s.sessionId ? tableSessions[s.sessionId]?.service : undefined
+    if (service) return serviceIsComplete(service, s.orders)
+    // Compatibility with older workspace bundles: do not infer whole-session
+    // completion from a partial board window when the check is unknown.
+    return s.orders.some(o => o.status === 'SERVED' || o.status === 'COMPLETED') && s.allServed && checkAllowsSettlement(s)
   }
   const paymentEligibility = (s: Sitting) => getSittingPaymentEligibility(s, {
     check: s.checkId ? checks[s.checkId] : undefined,
-    checkAllServed: checkAllowsSettlement(s), hasPayPerm: canComplete && canCollectPay,
+    checkAllServed: sittingServiceComplete(s) && checkAllowsSettlement(s), hasPayPerm: canComplete && canCollectPay,
   })
   const openPayment = (s: Sitting) => {
     const { eligible, reason } = paymentEligibility(s)
@@ -735,6 +742,9 @@ export function OrdersView() {
     viewedBillSitting.orders.map(o => [o.id, o.updatedAt, o.status]),
   ]) : undefined
   const collectingEndedCheck = paySitting?.state === 'Ended' && Boolean(paySitting.checkId && paySitting.sessionId)
+  const livePaySitting = paySitting && sessionFor(paySitting.key)
+  const activeServiceBlocked = Boolean(paySitting && !collectingEndedCheck &&
+    (!livePaySitting || !sittingServiceComplete(livePaySitting) || !checkAllowsSettlement(livePaySitting)))
   const billSitting = billDoc ? sittings.find((s) => s.state === 'Ended' && s.checkId === billDoc.checkId &&
     s.orders.some((o) => o.id === billDoc.orderId)) : undefined
   const billCheck = billSitting?.checkId ? checks[billSitting.checkId] : undefined
@@ -881,11 +891,12 @@ export function OrdersView() {
         throw new Error(err?.error || 'Failed to cancel order')
       }
       const data = await res.json()
-      const confirmed = data.order || { ...order, status: 'CANCELLED' }
-      addOrUpdateOrder(confirmed, false, { force: true })
-      if (detailOrderId === order.id) {
-        setFallbackDetailOrder(confirmed)
+      const confirmed = data.order
+      if (confirmed?.id === order.id && confirmed.status === 'CANCELLED') {
+        addOrUpdateOrder(confirmed)
+        if (detailOrderId === order.id) setFallbackDetailOrder(confirmed)
       }
+      syncOrders()
       toast.success(`Order #${order.orderNumber} cancelled`)
     } catch (err: any) {
       toast.error(err?.message || 'Could not cancel order')
@@ -1125,7 +1136,7 @@ export function OrdersView() {
                 sitting={sitting}
                 currencySymbol={cs}
                 eligibility={paymentEligibility(sitting)}
-                checkAllServed={checkAllowsSettlement(sitting)}
+                serviceComplete={sittingServiceComplete(sitting)}
                 dishImages={dishImages}
                 timeZone={restaurantTimeZone}
                 now={now}
@@ -1562,10 +1573,14 @@ export function OrdersView() {
           setReadSittingKey(null); openIssuedDoc(readSitting, 'refund')
         } : undefined}
       />}
-      {cancelSitting && canCancelSittingOrder && <SessionCancelDialog info={sessionInfo(cancelSitting)} eligible={cancellableSessionOrders(cancelSitting)}
-        close={() => setCancelSittingKey(null)} confirm={async (order, reason) => {
-          if (!cancellableSessionOrders(cancelSitting).some(o => o.id === order.id)) throw new Error('Order is no longer eligible')
-          await handleCancelOrder(order, reason); void refresh()
+      {cancelSitting && canCancelSittingOrder && <SessionCancelDialog key={cancelSitting.key} info={sessionInfo(cancelSitting)} eligible={cancellableSessionOrders(cancelSitting)}
+        close={() => setCancelSittingKey(null)} confirm={async (selected, reason) => {
+          const eligible = new Set(cancellableSessionOrders(cancelSitting).map(order => order.id))
+          if (!selected.every(order => eligible.has(order.id))) throw new Error('An order is no longer eligible')
+          // Keep the existing transaction per ticket: do not issue concurrent
+          // recalculations or retry a batch blindly after a partial success.
+          try { for (const order of selected) await handleCancelOrder(order, reason) }
+          finally { syncOrders() }
         }} />}
       {refundSitting?.sessionId && canRefund && canReadOrders && issuedFor(refundSitting) && <SessionRefundDialog key={refundSitting.sessionId}
         info={sessionInfo(refundSitting)} restaurant={tenant.name} sessionId={refundSitting.sessionId} issued={issuedFor(refundSitting)!}
@@ -1761,6 +1776,7 @@ export function OrdersView() {
         currencySymbol={cs}
         startedAt={paySitting?.startedAt ?? null}
         canCollectPayment={canCollectPay}
+        activeServiceBlocked={activeServiceBlocked}
         endedCheckOnly={collectingEndedCheck}
         open={canCollectPay && paySitting !== null}
         onOpenChange={(v) => !v && setPaySitting(null)}
@@ -2282,7 +2298,7 @@ function independentEnded(s: Sitting) {
 function SittingCard({
   sitting,
   eligibility,
-  checkAllServed,
+  serviceComplete,
   currencySymbol,
   dishImages,
   timeZone = 'Asia/Kolkata',
@@ -2314,7 +2330,7 @@ function SittingCard({
 }: {
   sitting: Sitting
   eligibility: ReturnType<typeof getSittingPaymentEligibility>
-  checkAllServed: boolean
+  serviceComplete: boolean
   currencySymbol: string
   dishImages: Record<string, string>
   timeZone?: string
@@ -2365,12 +2381,11 @@ function SittingCard({
   )
   const billTotal = sitting.total
   const financial = sessionFinancialState({ ...sitting, total: billTotal }, issued)
-  const servingLabel = onlyPendingActivation ? 'Awaiting Acceptance'
+  const servingLabel = serviceComplete ? 'Service Complete'
+    : onlyPendingActivation ? 'Awaiting Acceptance'
     : validOrders.length === 0 ? 'No Items to Serve'
       : validOrders.every((order) => order.status === 'PREPARING') ? 'All Items Preparing'
-        : toServe.length > 0 ? (remainingQty > 0 ? `${remainingQty} to Serve` : 'Service Pending')
-          : sitting.allServed && checkAllServed ? 'All Served'
-            : 'Service Pending'
+        : toServe.length > 0 && remainingQty > 0 ? `${remainingQty} to Serve` : 'Service Pending'
   const paymentReason = eligibility.reason
   const { orders: shownOrderCount, items: shownItemCount } = sittingCounts(sitting)
   const cardName = sittingTitle(sitting)
@@ -2562,7 +2577,7 @@ function SittingCard({
             data-serve-chip
             className={cn(
               'flex min-h-11 min-w-0 items-center justify-center gap-1.5 rounded-xl border px-2 py-1.5 text-center text-[11px] font-bold leading-tight [overflow-wrap:anywhere]',
-              sitting.allServed && checkAllServed
+              serviceComplete
                 ? 'border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-400/30 dark:bg-emerald-400/10 dark:text-emerald-200'
                 : 'border-orange-300/80 bg-orange-50 text-orange-900 dark:border-orange-400/35 dark:bg-orange-400/10 dark:text-orange-200',
             )}
@@ -2571,7 +2586,7 @@ function SittingCard({
               aria-hidden
               className={cn(
                 'size-3.5 shrink-0 transition-colors duration-200 stroke-[2.2]',
-                sitting.allServed && checkAllServed
+                serviceComplete
                   ? 'text-emerald-600 dark:text-emerald-400'
                   : 'text-orange-700 dark:text-orange-300',
               )}

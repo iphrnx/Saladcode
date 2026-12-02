@@ -92,14 +92,20 @@ export function DinerOrderTracker({
   const hideTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const panelRef = useRef<HTMLDivElement>(null)
   const buttonRef = useRef<HTMLButtonElement>(null)
+  const activeRead = useRef<AbortController | null>(null)
 
   const load = useCallback(async () => {
     if (!sessionToken) return
+    activeRead.current?.abort()
+    const read = new AbortController()
+    activeRead.current = read
     setLoading(true)
     try {
       const res = await edgeFetch('/api/table-session/orders', {
         headers: { 'x-session-token': sessionToken },
+        signal: read.signal,
       })
+      if (read.signal.aborted) return
       if (!res.ok) {
         if (res.status === 401 || res.status === 403) {
           setOrders([])
@@ -108,11 +114,10 @@ export function DinerOrderTracker({
         return
       }
       const body = await res.json().catch(() => null)
-      if (!Array.isArray(body?.orders)) return
+      if (read.signal.aborted || !Array.isArray(body?.orders)) return
 
       const next: TrackedOrder[] = body.orders
       const seen = seenRef.current
-      const firstLoad = seen.size === 0 && orders.length === 0
 
       // One announcement, for the most advanced single change. Several orders
       // moving at once is the kitchen working, not five separate events.
@@ -125,7 +130,7 @@ export function DinerOrderTracker({
 
       setOrders(next)
 
-      if (!firstLoad && changed) {
+      if (changed) {
         const copy = STATUS_ANNOUNCE[changed.status]
         if (copy) {
           // A second change inside the toast's life replaces it rather than
@@ -149,25 +154,30 @@ export function DinerOrderTracker({
     } catch {
       /* the next poll picks it up */
     } finally {
-      setLoading(false)
+      if (activeRead.current === read) {
+        activeRead.current = null
+        setLoading(false)
+      }
     }
   }, [sessionToken])
 
   // Load once, then poll — a kitchen update that is missed on the socket is
   // still seen within a few seconds, and the popover is always close to true.
   useEffect(() => {
-    if (!sessionToken) {
-      setOrders([])
-      seenRef.current.clear()
-      return
-    }
-    void load()
+    setOrders([])
+    setLoading(false)
+    seenRef.current.clear()
+    if (!sessionToken) return
     const t = setInterval(load, 5000)
-    return () => clearInterval(t)
+    return () => {
+      clearInterval(t)
+      activeRead.current?.abort()
+      activeRead.current = null
+    }
   }, [sessionToken, load])
 
   useEffect(() => {
-    if (refreshKey !== undefined) void load()
+    void load()
   }, [refreshKey, load])
 
   // Timers outlive a render, so they are cleared with the component.

@@ -4,6 +4,7 @@ import { createContext, useContext, useCallback, useMemo, useState, useEffect, u
 import { edgeFetch, onForbidden } from '@/lib/edge'
 import { describeFailure, failIfNotOk, type ApiFailure } from '@/lib/api-error'
 import { hasPermission } from '@/lib/permissions'
+import { isNewerOrderVersion, type SessionService } from '@/lib/order-service'
 
 export interface Tenant {
   id: string
@@ -240,6 +241,7 @@ export interface TableSitting {
   startedAt: string
   endedAt: string | null
   dinerNumber?: number | null
+  service?: SessionService
 }
 
 export interface SubscriptionState {
@@ -470,9 +472,7 @@ interface AppContextValue {
 const AppContext = createContext<AppContextValue | null>(null)
 
 function isNewerOrder(current: Order, incoming: Order) {
-  const currentTime = Date.parse(current.updatedAt ?? '')
-  const incomingTime = Date.parse(incoming.updatedAt ?? '')
-  return !Number.isFinite(currentTime) || incomingTime > currentTime
+  return isNewerOrderVersion(incoming.updatedAt, current.updatedAt)
 }
 
 export function AppDataProvider({ children }: { children: ReactNode }) {
@@ -928,8 +928,11 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
               let changed = false
               for (const [k, v] of Object.entries(json.tableSessions)) {
                 const p = prev[k]
-                const cur = v as any
-                if (!p || p.status !== cur.status || p.endedAt !== cur.endedAt || p.tableId !== cur.tableId || p.dinerNumber !== cur.dinerNumber) {
+                const cur = v as TableSitting
+                if (!p || p.status !== cur.status || p.endedAt !== cur.endedAt || p.tableId !== cur.tableId || p.dinerNumber !== cur.dinerNumber ||
+                  p.service?.orderCount !== cur.service?.orderCount ||
+                  p.service?.unservedOrders.length !== cur.service?.unservedOrders.length ||
+                  p.service?.unservedOrders.some((o, i) => o.id !== cur.service?.unservedOrders[i]?.id || o.updatedAt !== cur.service?.unservedOrders[i]?.updatedAt)) {
                   changed = true
                   break
                 }

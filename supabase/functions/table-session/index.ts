@@ -633,7 +633,7 @@ async function active(req: Request): Promise<Response> {
   const recentlyClosed = new Date(Date.now() - 3 * 60_000).toISOString();
   const { data, error } = await admin()
     .from("table_sessions")
-    .select("*, table:tables(*), order_rows:orders(id, status, payment_status, total, created_at, items:order_items(id, name, quantity, price, portion, portion_id, status))")
+    .select("*, table:tables(*), order_rows:orders(id, status, payment_status, total, created_at, updated_at, items:order_items(id, name, quantity, price, portion, portion_id, status))")
     .eq("tenant_id", tenantId)
     .or(`status.eq.ACTIVE,and(status.eq.ENDED,ended_at.gte.${recentlyClosed})`)
     .order("created_at", { ascending: false });
@@ -1162,7 +1162,7 @@ async function myOrders(req: Request): Promise<Response> {
   const session = token ? await tableSession(token) : null;
   if (!session || session.status !== "ACTIVE") return json(req, { error: "Session required." }, 401);
 
-  const { data } = await admin()
+  const { data, error } = await admin()
     .from("orders")
     .select("id, order_number, status, total, created_at, items:order_items(name, quantity, portion, price, status)")
     .eq("tenant_id", session.tenantId)
@@ -1170,6 +1170,7 @@ async function myOrders(req: Request): Promise<Response> {
     // A held order is still this diner's order — it is shown, marked as
     // waiting, because hiding it would look like the order was lost.
     .order("created_at", { ascending: true });
+  if (error) return json(req, { error: "Could not load your orders. Please retry." }, 503);
 
   const orders = (data ?? []).map((o: any) => ({
     id: o.id,

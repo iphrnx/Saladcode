@@ -48,6 +48,7 @@ export function SessionPaymentDialog({
   tableHint,
   currencySymbol = '₹',
   canCollectPayment,
+  activeServiceBlocked = false,
   endedCheckOnly = false,
   sessionClosureConfirmed = true,
   open,
@@ -66,6 +67,8 @@ export function SessionPaymentDialog({
   tableHint?: string
   currencySymbol?: string
   canCollectPayment: boolean
+  /** Stop new active-session attempts without discarding an uncertain payment. */
+  activeServiceBlocked?: boolean
   endedCheckOnly?: boolean
   /** Orders gates the closing receipt on the server session status. */
   sessionClosureConfirmed?: boolean
@@ -417,7 +420,7 @@ export function SessionPaymentDialog({
    * For already-settled checks (Due = ₹0): Returns existing settlement and invoice idempotently.
    */
   const pay = async () => {
-    if (!canCollectPayment || busy || loading || loadError) return
+    if (!canCollectPayment || busy || loading || loadError || (activeServiceBlocked && !activeUnconfirmed)) return
     if (endedCheckOnly) {
       if (!attemptScope || !checkId || !sessionId || endedAttemptBusy.current) return
       let attempt = endedAttempts.current.get(attemptScope)
@@ -991,7 +994,7 @@ export function SessionPaymentDialog({
           {stage === 'pay' && (
             <div className="flex items-center gap-2"><Button variant="outline" onClick={handleClose} disabled={busy}>Go Back</Button><Button
               onClick={() => void pay()}
-              disabled={busy || loading || !totals || Boolean(loadError)}
+              disabled={busy || loading || !totals || Boolean(loadError) || (activeServiceBlocked && !activeUnconfirmed)}
               className="h-auto min-h-12 min-w-0 flex-1 whitespace-normal rounded-2xl bg-primary py-2 text-sm font-bold text-primary-foreground hover:bg-primary/90"
             >
               {busy || loading ? (
@@ -1041,7 +1044,7 @@ export function SessionPaymentDialog({
                 onClick={() => {
                   void pay()
                 }}
-                disabled={busy}
+                disabled={busy || (activeServiceBlocked && !activeUnconfirmed)}
                 className="h-11 w-full rounded-xl bg-primary text-[14.5px] font-semibold text-primary-foreground shadow-md shadow-primary/20 hover:bg-primary/90 cursor-pointer"
               >
                 {busy ? <Loader2 className="mr-2 size-4.5 animate-spin" /> : <RotateCw className="mr-2 size-4" />}
