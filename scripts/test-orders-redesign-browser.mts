@@ -523,7 +523,7 @@ try {
     assert.ok(await js(`document.querySelector('[data-order-row="active"]') && document.querySelector('[data-session-card="active-session"] dl').innerText.includes('1,223.50')`))
     assert.ok(await js(`${textTarget('[data-session-card="active-session"] button', 'Complete & Pay')}.disabled`))
     await openMenu('cancelled')
-    assert.equal(await js(`${add}.hasAttribute('data-disabled')`), true)
+    assert.equal(await js(`Boolean(${add})`), false, 'Cancelled sessions must not offer Add Items')
     console.log('PASS Cashier Add Items uses the active table, retries exact payload across reload, isolates carts and closes checkout for the new KOT')
   } else if (process.env.TEST_BATCH_CANCEL === '1') {
     await cdp('Page.navigate', {url:`http://127.0.0.1:${addr.port}/?cancel-batch`})
