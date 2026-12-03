@@ -85,7 +85,7 @@ const syncCheckout=state=>{
 if(checkout) {
   Object.assign(checks['active-check'],{sessionId:'active-session',anchorSessionId:'active-session',viewBillScopeValid:true,orderCount:2,total:1300,paid:200,outstanding:1100,subtotal:1200,tax:75,serviceCharge:25,allServed:false});
   Object.assign(orders[0],{status:'SERVED',paymentStatus:'PAID'});
-  rows=[...orders,{...orders[0],id:'companion',orderNumber:900,status:'READY',updatedAt:'2026-11-29T06:30:00Z'}];
+  rows=[...orders,{...orders[0],id:'companion',orderNumber:900,status:'READY',paymentStatus:location.search.includes('view-bill')?'UNPAID':orders[0].paymentStatus,updatedAt:'2026-11-29T06:30:00Z'}];
   checks['active-check'].unservedOrders=[{id:'companion',updatedAt:'2026-11-29T06:30:00Z'}];
   tableSessions['active-session'].service={orderCount:3,unservedOrders:[{id:'companion',updatedAt:'2026-11-29T06:30:00Z'}]};
   // The server owns three orders; only two are in this workspace window.
@@ -368,6 +368,33 @@ try {
       assert.ok(layout.preview >= 90, `item preview at ${width}: ${layout.preview}px`)
       assert.ok(layout.labels.every((label: string) => label === 'Table 4 · Diner'), `no technical diner suffix at ${width}`)
       assert.ok(layout.labels.every((label: string) => label.includes('Table 4') && label.includes('Diner')), `same-table titles at ${width}`)
+      for (const dark of [false, true]) {
+        await js(`document.documentElement.classList.toggle('dark', ${dark})`)
+        const frame = await js(`(() => {
+          const cards = [...document.querySelectorAll('[data-session-card]')];
+          const paid = document.querySelector('[data-session-card="paid-session"]');
+          const badge = [...paid.querySelectorAll('span')].find(e => e.textContent.trim() === 'Session ended' && !e.childElementCount).parentElement;
+          const summary = paid.querySelector('[aria-label="Bill totals"]');
+          const color = getComputedStyle(badge).backgroundColor;
+          const probe = document.createElement('div');
+          probe.style.backgroundColor = 'var(--secondary)';
+          document.body.append(probe);
+          const neutral = color === getComputedStyle(probe).backgroundColor;
+          const orange = [35, 50].map(opacity => {
+            probe.style.borderTopColor = 'color-mix(in oklab, var(--primary) ' + opacity + '%, transparent)';
+            return getComputedStyle(probe).borderTopColor;
+          });
+          probe.remove();
+          return { neutral, noBanner: !paid.innerText.includes('Order Completed'),
+            summary: summary.innerText.includes('Paid'),
+            frames: cards.every(card => {
+              const css = getComputedStyle(card);
+              return ['Top','Right','Bottom','Left'].every(side => css['border'+side+'Width'] === '1px' && css['border'+side+'Color'] === css.borderTopColor)
+                && orange.includes(css.borderTopColor) && card.scrollWidth <= card.clientWidth + 1;
+            }) };
+        })()`)
+        assert.deepEqual(frame, { neutral: true, noBanner: true, summary: true, frames: true }, `session card at ${width}px (${dark ? 'dark' : 'light'})`)
+      }
     }
     console.log('PASS Chromium: seven widths; rendered bill/checkout contrast, long status, time, item overflow, distinct sibling sessions and no manual End Session')
     process.exitCode = 0
@@ -496,7 +523,7 @@ try {
     assert.ok(await js(`document.querySelector('[data-order-row="active"]') && document.querySelector('[data-session-card="active-session"] dl').innerText.includes('1,223.50')`))
     assert.ok(await js(`${textTarget('[data-session-card="active-session"] button', 'Complete & Pay')}.disabled`))
     await openMenu('cancelled')
-    assert.equal(await js(`${add}.hasAttribute('data-disabled')`), true)
+    assert.equal(await js(`Boolean(${add})`), false, 'Cancelled sessions must not offer Add Items')
     console.log('PASS Cashier Add Items uses the active table, retries exact payload across reload, isolates carts and closes checkout for the new KOT')
   } else if (process.env.TEST_BATCH_CANCEL === '1') {
     await cdp('Page.navigate', {url:`http://127.0.0.1:${addr.port}/?cancel-batch`})
@@ -533,9 +560,12 @@ try {
     const disabled = () => js(`${billAction}?.hasAttribute('data-disabled')`)
     await openMenu()
     assert.equal(await disabled(), true)
+    assert.equal(await js(`${textTarget(menu, 'Add Items')}?.classList.contains('text-primary')`), true)
+    assert.equal(await js(`Boolean(${textTarget(menu, 'Cancel Order')})`), true)
     assert.deepEqual(await js(`Array.from(document.querySelectorAll('${menu}')).slice(1,3).map(b=>b.textContent.trim())`), ['Add Items','View Bill'])
     await js('window.checkoutSync({status:"SERVED"})')
     await wait(async () => (await disabled()) === false)
+    assert.equal(await js(`Boolean(${textTarget(menu, 'Cancel Order')})`), false)
     await click(billAction)
     await inDialog('#900')
     await inDialog('Bill reference')
@@ -550,6 +580,7 @@ try {
     assert.equal(await disabled(), true)
     await js('window.checkoutSync({closed:true,status:"COMPLETED"})')
     await wait(async () => (await disabled()) === false)
+    assert.equal(await js(`Boolean(${textTarget(menu, 'Add Items')} || ${textTarget(menu, 'Cancel Order')})`), false)
     await click(billAction)
     await inDialog('INV-TEST')
     await inDialog('Payment date')
@@ -604,7 +635,7 @@ try {
     await wait(() => js(`${pay} && !${pay}.disabled`))
     assert.equal(await text('active','h3'), 'Table 4 · Diner 1')
     assert.equal(await text('paid','h3'), 'Table 4 · Diner 2')
-    assert.deepEqual(await openMenu(), [['View Order Details',false],['Add Items',false],['View Bill',false],['Print Receipt',true],['Cancel Order',true],['Issue Refund',true]])
+    assert.deepEqual(await openMenu(), [['View Order Details',false],['Add Items',false],['View Bill',false],['Print Receipt',true],['Issue Refund',true]])
     await click(textTarget('[role=menuitem]', 'View Order Details'))
     await inDialog('₹1,100.00')
     await click(textTarget('[role=dialog] button','Go to Payment'))
@@ -617,7 +648,7 @@ try {
     assert.equal(paid.checkId, 'active-check')
     assert.equal(paid.sessionId, 'active-session')
     await cdp('Page.reload')
-    await wait(() => js(`document.querySelector('${card}')?.innerText.includes('Order Completed')`))
+    await wait(() => js(`document.querySelector('${card} [aria-label="Bill totals"]')?.innerText.includes('Paid') && document.querySelector('${card}')?.innerText.includes('Session ended')`))
     assert.equal(await text('paid','h3'), 'Table 4 · Diner 2')
     await js('window.checkoutSync({third:true})')
     await wait(() => js(`document.querySelector('[data-session-card="cancelled-session"] h3')?.textContent.includes('Diner 3')`))
@@ -714,7 +745,7 @@ try {
   await click(`document.querySelector('[role=dialog] button[aria-pressed="false"]')`)
   await click(textTarget('[role=dialog] button', 'Confirm Cancellation'))
   await wait(() => js(`window.fixtureRequests.some(r=>r.path==='/api/orders/active/cancel') && !document.querySelector('[role=dialog]')`))
-  await openMenu('paid')
+  assert.deepEqual(await openMenu('paid'), [['View Order Details',false],['View Bill',false],['Print Receipt',false],['Issue Refund',false]])
   await click(textTarget('[role=menuitem]', 'Print Receipt'))
   await wait(() => js(`document.querySelector('iframe[title="Thermal receipt preview"]')?.srcdoc.includes('INV-747')`))
   assert.equal(await js(`document.querySelector('iframe').srcdoc.includes('FIXTURE-FSSAI') && document.querySelector('iframe').srcdoc.includes('restrofi.in')`), true)
@@ -756,7 +787,7 @@ try {
     observer.onmessage = e => { const r = JSON.parse(String(e.data)); if (r.id === observerId) resolve(r.result?.result?.value) }
     observer.send(JSON.stringify({id:++observerId,method:'Runtime.evaluate',params:{expression,returnByValue:true}}))
   })
-  await wait(() => observerJS(`document.querySelector('[data-session-card="paid-session"]')?.innerText.includes('Order Completed')`))
+  await wait(() => observerJS(`document.querySelector('[data-session-card="paid-session"] [aria-label="Bill totals"]')?.innerText.includes('Paid')`))
   await cdp('Page.bringToFront')
   assert.equal(await js(`Array.from(document.querySelectorAll('[role=dialog] button')).find(x=>x.innerText.includes('Confirm Full Refund')).disabled`), true)
   await click(`document.querySelector('[role=dialog] input[type=checkbox]')`)
@@ -781,7 +812,7 @@ try {
   await cdp('Page.navigate', { url: `http://127.0.0.1:${addr.port}/?desktop` })
   await wait(() => js(`document.querySelectorAll('[data-session-card]').length===4 && document.body.innerText.includes('Refund Completed')`))
   assert.equal(await js('document.documentElement.scrollWidth <= innerWidth'), true)
-  assert.deepEqual(await openMenu('refunded'), [['View Order Details',false],['Add Items',true],['View Bill',false],['Print Receipt',false],['Cancel Order',true],['Issue Refund',true]])
+  assert.deepEqual(await openMenu('refunded'), [['View Order Details',false],['View Bill',false],['Print Receipt',false],['Issue Refund',true]])
   console.log('PASS Chromium 375px and 1280px: four states, permission and menu gates, read-only details, named Add Items and cancellation, invoice receipt preview, confirmed refund, no page overflow')
   }
   }

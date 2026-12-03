@@ -2368,6 +2368,8 @@ function SittingCard({
   const hasPayPerm = canComplete && canCollectPay
   const onlyPendingActivation = sitting.orders.every((order) => order.status === 'PENDING_ACTIVATION')
   const canPay = active && eligibility.eligible && !paymentBusy
+  const showAddItems = active && canAddItems
+  const showCancel = canCancel && cancellableSessionOrders(sitting).length > 0
 
   // The parent keys each card by session ID, so another sitting cannot reuse this state.
   const [expansion, setExpansion] = useState<OrderExpansion | null>(null)
@@ -2426,9 +2428,7 @@ function SittingCard({
       className={cn(
         '@container/session relative w-full min-w-0 self-start gap-2.5 rounded-[20px] border p-3 sm:p-4 transition-colors motion-reduce:transition-none',
         'bg-gradient-to-b from-card via-card to-orange-50/55 dark:to-orange-950/20 shadow-[0_2px_10px_-2px_rgba(15,23,42,0.08)] dark:shadow-[0_4px_14px_-4px_rgba(0,0,0,0.45)]',
-        onlyPendingActivation
-          ? 'border-amber-300/90 dark:border-amber-700/75'
-          : 'border-stone-300/90 dark:border-white/16 hover:border-orange-400/55 dark:hover:border-orange-400/40',
+        'border-primary/35 hover:border-primary/50',
       )}
     >
       {/* Session header */}
@@ -2444,7 +2444,7 @@ function SittingCard({
             )}
           </span>
           <div className="min-w-0 flex-1">
-            <h3 className="text-[20px] @[20rem]/session:text-[23px] font-extrabold leading-[1.14] tracking-tight text-foreground [overflow-wrap:anywhere]">
+            <h3 className="text-[18px] @[20rem]/session:text-[21px] font-extrabold leading-[1.14] tracking-tight text-foreground [overflow-wrap:anywhere]">
               {cardName}
             </h3>
             <p className="mt-1 text-[11px] font-medium leading-snug text-muted-foreground [overflow-wrap:anywhere]">
@@ -2463,7 +2463,7 @@ function SittingCard({
                 ? 'bg-amber-100 text-amber-950 dark:bg-amber-400/15 dark:text-amber-200'
                 : active
                   ? 'bg-emerald-100 text-emerald-900 dark:bg-emerald-400/15 dark:text-emerald-200'
-                  : ended ? 'bg-red-100 text-red-800 dark:bg-red-400/15 dark:text-red-300' : 'bg-secondary text-muted-foreground',
+                  : 'bg-secondary text-muted-foreground',
             )}
           >
             <span
@@ -2473,13 +2473,13 @@ function SittingCard({
                   ? 'bg-amber-500'
                   : active
                     ? 'bg-emerald-500'
-                    : ended ? 'bg-red-600' : 'bg-muted-foreground',
+                    : 'bg-muted-foreground',
               )}
             />
             <span>{ended ? 'Session ended' : active ? 'Active' : onlyPendingActivation ? 'Awaiting' : 'Status unavailable'}</span>
           </span>
 
-          {(canRead || canAddItems || canCancel || canRefund) && <DropdownMenu modal={false}>
+          {(canRead || showAddItems || showCancel || canRefund) && <DropdownMenu modal={false}>
             <DropdownMenuTrigger asChild>
               <Button
                 variant="ghost"
@@ -2492,11 +2492,11 @@ function SittingCard({
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end" className="w-52">
               {canRead && <DropdownMenuItem onSelect={onView}><Eye /> View Order Details</DropdownMenuItem>}
-              {canAddItems && <DropdownMenuItem disabled={!addTarget || paymentBusy} onSelect={onAddItems} className={addTarget && !paymentBusy ? 'font-semibold text-primary focus:text-primary' : undefined}><PlusCircle /> Add Items</DropdownMenuItem>}
+              {showAddItems && <DropdownMenuItem disabled={!addTarget || paymentBusy} onSelect={onAddItems} className={addTarget && !paymentBusy ? 'font-semibold text-primary focus:text-primary' : undefined}><PlusCircle /> Add Items</DropdownMenuItem>}
               {canRead && <DropdownMenuItem disabled={!canViewBill} onSelect={onViewBill}><FileText /> View Bill</DropdownMenuItem>}
               {canRead && <DropdownMenuItem disabled={!issued} onSelect={() => onBill(sitting, 'receipt')}><Printer /> Print Receipt</DropdownMenuItem>}
-              {(canCancel || canRefund) && (canRead || canAddItems) && <DropdownMenuSeparator />}
-              {canCancel && <DropdownMenuItem disabled={!cancellableSessionOrders(sitting).length || paymentBusy} onSelect={onCancel} className="text-destructive"><Trash2 /> Cancel Order</DropdownMenuItem>}
+              {(showCancel || canRefund) && (canRead || showAddItems) && <DropdownMenuSeparator />}
+              {showCancel && <DropdownMenuItem disabled={paymentBusy} onSelect={onCancel} className="text-destructive"><Trash2 /> Cancel Order</DropdownMenuItem>}
               {canRefund && <DropdownMenuItem disabled={paymentBusy || !canStartSessionRefund(issued, independentEnded(sitting))} onSelect={onRefund}><ReceiptText /> {issued?.refund?.status === 'PENDING_CONFIRMATION' && issued.refund.attemptKey ? 'Resume Refund' : issued?.refund?.status === 'PENDING_CONFIRMATION' && issued.refund.canReconcile ? 'Reconcile Refund' : 'Issue Refund'}</DropdownMenuItem>}
             </DropdownMenuContent>
           </DropdownMenu>}
@@ -2563,12 +2563,10 @@ function SittingCard({
           </dl>
         </div>
 
-        {financial.badge === 'Cancelled' || financial.badge === 'Refunded' || (financial.badge === 'Paid' && ended) ? (
-          <div className={cn('flex min-h-11 items-center justify-center gap-2 rounded-xl border px-2 text-sm font-bold', financial.badge === 'Paid'
-            ? 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-400/20 dark:bg-emerald-400/10 dark:text-emerald-200'
-            : 'border-red-200 bg-red-50 text-red-800 dark:border-red-400/20 dark:bg-red-400/10 dark:text-red-200')}>
-            {financial.badge === 'Paid' ? <CircleCheck className="size-4" aria-hidden /> : <XCircle className="size-4" aria-hidden />}
-            {financial.badge === 'Paid' ? 'Order Completed' : financial.badge === 'Cancelled' ? 'Order Cancelled' : 'Refund Completed'}
+        {financial.badge === 'Cancelled' || financial.badge === 'Refunded' ? (
+          <div className="flex min-h-11 items-center justify-center gap-2 rounded-xl border border-red-200 bg-red-50 px-2 text-sm font-bold text-red-800 dark:border-red-400/20 dark:bg-red-400/10 dark:text-red-200">
+            <XCircle className="size-4" aria-hidden />
+            {financial.badge === 'Cancelled' ? 'Order Cancelled' : 'Refund Completed'}
           </div>
         ) : financial.badge === 'Due' && <div className={cn(
           'grid min-w-0 items-stretch gap-1.5',
