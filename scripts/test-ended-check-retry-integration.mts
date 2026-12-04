@@ -185,6 +185,25 @@ assert.equal((await (await syncQr()).json()).orders.some((o: {tableId: string}) 
 actorTenant = tenant
 console.log('PASS QR/POS metadata: first, held and repeat orders, bootstrap/delta parity, per-session checks, tenant and capability isolation')
 
+const decide = (order: string, action: 'accept' | 'reject') => ordersRoute(new Request(`${rest}/functions/v1/orders/${order}/${action}`, { method: 'POST', body: '{}' }))
+const orderState = (id: string) => sql(`select status from public.orders where id='${id}'`)
+assert.equal(orderState(qrNext.id), 'PENDING_ACTIVATION')
+const approvedRepeat = await decide(qrNext.id, 'accept')
+assert.equal(approvedRepeat.status, 200, await approvedRepeat.clone().text())
+assert.equal((await approvedRepeat.json()).order.status, 'PENDING')
+assert.equal(orderState(qrSibling.id), 'PENDING_ACTIVATION')
+assert.equal((await decide(qrNext.id, 'accept')).status, 200)
+const more = await place({tableSessionToken: qr.sessionToken})
+const another = await place({tableSessionToken: qr.sessionToken})
+assert.equal((await decide(more.id, 'reject')).status, 200)
+assert.equal(orderState(more.id), 'CANCELLED')
+assert.equal(orderState(another.id), 'PENDING_ACTIVATION')
+assert.equal(orderState(qrSibling.id), 'PENDING_ACTIVATION')
+assert.equal((await decide(another.id, 'accept')).status, 200)
+// Keep the original bill fixture limited to its two original tickets.
+sql(`delete from public.orders where tenant_id='${tenant}' and table_session_id='${qr.tableSessionId}' and id in ('${more.id}','${another.id}')`)
+console.log('PASS explicit acceptance and rejection affect only the selected order; active-session repeat is accepted and retries are safe')
+
 
 // Simulate a disconnected workspace whose backlog contains more than one page
 // at an identical Postgres timestamp, including fractional seconds.
@@ -250,6 +269,38 @@ assert.equal(floor.sessions.find((s: {id:string}) => s.id === concurrent[1].tabl
   afterPartialClosure.tableSessions[concurrent[1].tableSessionId].dinerNumber)
 console.log('PASS concurrent POS/QR first orders receive unique labels; scan-only and historical sessions do not consume ordinals')
 console.log('PASS ended diner labels after final closure, bootstrap and a new independent visit')
+
+const expiring = await place({qrToken:'qr-metadata-fixture'})
+sql(`update public.table_sessions set activation_requested_at=now()-interval '16 minutes' where id='${expiring.tableSessionId}';
+     update public.orders set created_at=now()-interval '16 minutes' where id='${expiring.id}'`)
+const expiryLock = spawn('docker', ['exec', '-i', container, 'psql', '-U', 'postgres', '-XAtq', '-v', 'ON_ERROR_STOP=1'])
+const expiryLockDone = new Promise<number | null>(resolve => expiryLock.once('close', resolve))
+const expiryLocked = new Promise<void>((resolve, reject) => {
+  let output = ''
+  expiryLock.stdout.on('data', chunk => { output += chunk; if (output.includes('expiry_lock_ready\n')) resolve() })
+  expiryLock.once('error', reject)
+  expiryLock.once('close', () => reject(new Error('Sitting-lock fixture exited before obtaining the lock')))
+})
+expiryLock.stdin.write(`begin; set local idle_in_transaction_session_timeout='8s'; select pg_advisory_xact_lock(hashtext('${expiring.tableSessionId}'));\n\\echo expiry_lock_ready\n`)
+try {
+  await expiryLocked
+  assert.equal(sql(`select public.expire_qr_sitting('${expiring.tableSessionId}',interval '15 minutes',true)`), 'f')
+  assert.equal(orderState(expiring.id), 'PENDING_ACTIVATION')
+} finally {
+  expiryLock.stdin.end('rollback;\n')
+  assert.equal(await expiryLockDone, 0)
+}
+assert.equal(sql(`select public.expire_qr_sitting('${expiring.tableSessionId}',interval '15 minutes',true)`), 't')
+assert.equal(orderState(expiring.id), 'CANCELLED')
+assert.equal(sql(`select status from public.table_checks where id='${expiring.checkId}'`), 'VOID')
+assert.equal(sql(`select status from public.table_sessions where id='${expiring.tableSessionId}'`), 'ENDED')
+assert.equal(sql(`select status from public.table_sessions where id='${fourth.tableSessionId}'`), 'ACTIVE')
+const otherHeld = await place({qrToken:'qr-metadata-fixture'})
+const posApprove = await floorRoute(new Request(`${rest}/functions/v1/table-session/approve`, {method:'POST',body:JSON.stringify({sessionId: nextVisit.tableSessionId})}))
+assert.equal(posApprove.status, 200, await posApprove.clone().text())
+assert.equal(orderState(nextVisit.id), 'PENDING')
+assert.equal(orderState(otherHeld.id), 'PENDING_ACTIVATION')
+console.log('PASS expiry skips a busy sitting, then closes and voids only the expired sitting; POS approval is session-scoped')
 
 const secondOrder = randomUUID()
 sql(`insert into public.orders (id,tenant_id,table_id,table_session_id,check_id,status,items_total,discount,tax,service_charge,total)

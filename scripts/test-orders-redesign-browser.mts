@@ -219,6 +219,10 @@ window.qrSync={
 let trackerReads=0, releaseTracker;
 window.dinerFixture={reads:()=>trackerReads, release:()=>releaseTracker?.()};
 export async function edgeFetch(path, options){
+  if (path==='/api/orders/qr-first/accept' && options?.method==='POST' && manualStatus==='PENDING_ACTIVATION') {
+    window.qrSync.acceptQR();
+    return Response.json({ order: {...first,status:'PENDING',updatedAt:t2} });
+  }
   if (path==='/api/table-session/orders') {
     if (options?.headers['x-session-token'] !== 'qr-tracker-fixture') return Response.json({}, {status:401});
     const request=++trackerReads;
@@ -231,7 +235,7 @@ export async function edgeFetch(path, options){
     const rows=bootstrapCount>=3?endedState():bootstrapCount===1&&sessionStorage.getItem('qr-repeat')?state():{orders:[pos],tableSessions:{'pos-session':makeSession('pos',null)}};
     if(bootstrapCount===2)await new Promise(resolve=>{pendingBootstrap=resolve});
     return Response.json({ ...rows, serverTime:t0, snapshotStartedAt:t0, checks:{}, tables:[], menuItems:[], tenant:{id:'fixture',name:'Cafe',currencySymbol:'₹'},
-      realtimeTopic:'fixture-topic',settings:{pref_sound_alerts:'false'},permissions:['orders.view','orders.create'] });
+      realtimeTopic:'fixture-topic',settings:{pref_sound_alerts:'false'},permissions:['orders.view','orders.create','orders.prepare','table-sessions.manage'] });
   }
   if(path.startsWith('/api/orders/sync?')){
     window.qrSync.counts.delta++;
@@ -447,8 +451,15 @@ try {
     assert.equal(await js(`Boolean(document.querySelector('[data-order-row="qr-first"]'))`), false)
     await js(`window.qrSync.holdQR()`)
     await wait(() => js(`document.querySelector('[data-order-row="qr-first"]')?.textContent.includes('Awaiting Acceptance')`))
-    await js(`window.qrSync.acceptQR()`)
+    const heldRow = '[data-order-row="qr-first"]'
+    if (await js(`document.querySelector('${heldRow} button[aria-controls]')?.getAttribute('aria-expanded') === 'false'`)) {
+      await click(`document.querySelector('${heldRow} button[aria-controls]')`)
+    }
+    await wait(() => js(`Boolean(${textTarget(`${heldRow} button`, 'Reject')})`))
+    await click(textTarget(`${heldRow} button`, 'Accept'))
     await wait(() => js(`document.querySelector('[data-order-row="qr-first"] button[aria-controls]')?.textContent.includes('Pending')`))
+    await wait(() => js(`Boolean(${textTarget(`${heldRow} button`, 'Start Preparing')})`))
+    assert.equal(await js(`document.querySelector('${heldRow} button[aria-controls]')?.getAttribute('aria-expanded')`), 'true')
     assert.equal(await js(`window.qrSync.counts.bootstrap`), 1)
     console.log('PASS already-open Orders: held QR broadcast and acceptance reconcile without reload')
     await cdp('Page.navigate', { url:`http://127.0.0.1:${addr.port}/?qr-metadata` })

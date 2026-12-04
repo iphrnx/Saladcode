@@ -132,17 +132,6 @@ async function publishOrderEvent(event: {
   if (event.sessionToken) publishToDiner(event.sessionToken, event.type, facts);
 }
 
-/** Every order on a session, in the shape the clients expect. */
-async function releasedSiblings(tenantId: string, sessionId: string): Promise<any[]> {
-  const { data } = await admin()
-    .from("orders")
-    .select(ORDER_SELECT)
-    .eq("tenant_id", tenantId)
-    .eq("table_session_id", sessionId)
-    .eq("status", "PENDING");
-  return (data ?? []).map(mapOrder);
-}
-
 /** The session token behind an order, so its diner can be told. */
 async function sessionTokenFor(order: any): Promise<string | null> {
   const sessionId = order?.tableSessionId ?? order?.table_session_id ?? null;
@@ -916,27 +905,18 @@ async function create(req: Request): Promise<Response> {
       }
 
       // Single source of truth: check auto_accept_orders from tenant settings
-      const { data: autoAcceptSetting } = await db
+      const { data: autoAcceptSetting, error: settingError } = await db
         .from("settings")
         .select("value")
         .eq("tenant_id", session.tenantId)
         .eq("key", "auto_accept_orders")
         .maybeSingle();
 
+      if (settingError) return json(req, { error: "Could not load the restaurant's order settings. Please retry." }, 503);
       const autoAccept = autoAcceptSetting?.value === "true";
       // If Auto Accept is ON, send directly to kitchen (held = false)
       // If Auto Accept is OFF, incoming table orders are held awaiting acceptance
       const held = !autoAccept;
-
-      if (autoAccept && session.activation === "PENDING") {
-        await db
-          .from("table_sessions")
-          .update({
-            activation_status: "ACTIVE",
-            activated_at: new Date().toISOString(),
-          })
-          .eq("id", session.sessionId);
-      }
 
       const created = await priceAndCreateOrder(db, {
         tenantId: session.tenantId,
@@ -1077,13 +1057,14 @@ async function create(req: Request): Promise<Response> {
         );
       }
 
-      const { data: autoAcceptSetting } = await db
+      const { data: autoAcceptSetting, error: settingError } = await db
         .from("settings")
         .select("value")
         .eq("tenant_id", tableRow.tenant_id)
         .eq("key", "auto_accept_orders")
         .maybeSingle();
 
+      if (settingError) return json(req, { error: "Could not load the restaurant's order settings. Please retry." }, 503);
       const autoAccept = autoAcceptSetting?.value === "true";
       const held = !autoAccept;
 
@@ -1355,19 +1336,22 @@ async function acceptHeldOrder(req: Request, id: string): Promise<Response> {
   if (current.status !== "PENDING_ACTIVATION") {
     // Already accepted, already cooking, already done: nothing to do, and
     // saying so is better than pretending to accept it again.
-    return json(req, { ok: true, already: true, status: current.status });
+    if (["CANCELLED", "REJECTED"].includes(current.status)) return json(req, { error: "This order can no longer be accepted." }, 409);
+    return json(req, { ok: true, already: true, status: current.status, order: mapOrder(current) });
   }
 
   const sessionId = (current as any).table_session_id as string | null;
 
   if (sessionId) {
-    const { error: activateError } = await admin().rpc("approve_table_activation", {
+    const { error: activateError } = await admin().rpc("approve_qr_orders", {
       p_tenant: g.session.tenantId,
       p_session: sessionId,
+      p_order: id,
       p_actor: g.session.kind === "owner" ? g.session.subjectId : null,
     });
 
     if (activateError) {
+      if (activateError.code === "55P03") return json(req, { error: "The order is being updated. Try again.", code: "order_busy" }, 409);
       const message = String(activateError.message ?? "");
       if (message.includes("ITEMS_UNAVAILABLE:")) {
         return json(
@@ -1379,7 +1363,8 @@ async function acceptHeldOrder(req: Request, id: string): Promise<Response> {
       if (message.includes("SESSION_")) {
         return json(req, { error: "That table session has already ended.", code: "session_ended" }, 409);
       }
-      return json(req, { error: message || "Could not accept the order." }, 500);
+      if (message === "ORDER_NOT_ACCEPTABLE") return json(req, { error: "This order can no longer be accepted." }, 409);
+      return json(req, { error: "Could not accept the order." }, 500);
     }
   } else {
     // Rung up at the till: no diner session, so nobody to accept and nothing to
@@ -1399,7 +1384,11 @@ async function acceptHeldOrder(req: Request, id: string): Promise<Response> {
     .eq("id", id)
     .eq("tenant_id", g.session.tenantId)
     .maybeSingle();
-  const order = fresh ? mapOrder(fresh) : null;
+  if (!fresh) return json(req, { error: "Could not confirm acceptance. Please retry." }, 503);
+  const order = mapOrder(fresh);
+  if (["PENDING_ACTIVATION", "CANCELLED", "REJECTED"].includes(order.status)) {
+    return json(req, { error: "This order was not accepted. Reload its current status and try again." }, 409);
+  }
 
   if (order) {
     await publishOrderEvent({
@@ -1410,20 +1399,7 @@ async function acceptHeldOrder(req: Request, id: string): Promise<Response> {
     });
   }
 
-  // The table may have released siblings too; tell the room about those.
-  if (sessionId) {
-    for (const sibling of await releasedSiblings(g.session.tenantId, sessionId)) {
-      if (sibling.id === id) continue;
-      await publishOrderEvent({
-        type: "ORDER_UPDATED",
-        tenantId: g.session.tenantId,
-        order: sibling,
-        sessionToken: await sessionTokenFor(sibling),
-      });
-    }
-  }
-
-  return json(req, { ok: true, already: false, status: order?.status ?? "PENDING", order });
+  return json(req, { ok: true, already: false, status: order.status, order });
 }
 
 /**
@@ -1462,15 +1438,14 @@ async function rejectHeldOrder(req: Request, id: string): Promise<Response> {
     .eq("id", id)
     .eq("tenant_id", g.session.tenantId)
     .maybeSingle();
-  const order = fresh ? mapOrder(fresh) : null;
-
-  if (order) {
-    await publishOrderEvent({
-      type: "ORDER_UPDATED",
-      tenantId: g.session.tenantId,
-      order,
-      sessionToken: await sessionTokenFor(order),
-    });
+  if (!fresh) return json(req, { error: "Could not confirm rejection. Please retry." }, 503);
+  const order = mapOrder(fresh);
+  const sessionToken = await sessionTokenFor(order);
+  await publishOrderEvent({ type: "ORDER_UPDATED", tenantId: g.session.tenantId, order, sessionToken });
+  if (result.session_ended_at) {
+    const ended = { sessionId: order.tableSessionId, tableId: order.tableId, status: "ENDED", endedAt: result.session_ended_at };
+    await publishToStaff(g.session.tenantId, "SESSION_ENDED", ended);
+    if (sessionToken) publishToDiner(sessionToken, "SESSION_ENDED", ended);
   }
 
   return json(req, { ok: true, status: "CANCELLED", order });
@@ -1683,149 +1658,8 @@ async function update(req: Request, id: string | null): Promise<Response> {
       }
       return await cancelOrder(req, id);
     }
-    if (target === "PENDING" && current.status === "PENDING_ACTIVATION") {
-      const sessionId = (current as any).table_session_id;
-      if (!sessionId) {
-        const { error: promoteError } = await db
-          .from("orders")
-          .update({ status: "PENDING", updated_at: new Date().toISOString() })
-          .eq("id", id)
-          .eq("tenant_id", g.session.tenantId)
-          .eq("status", "PENDING_ACTIVATION");
-        if (promoteError) return json(req, { error: promoteError.message }, 500);
-
-        const { data: promoted } = await db
-          .from("orders")
-          .select(ORDER_SELECT)
-          .eq("id", id)
-          .eq("tenant_id", g.session.tenantId)
-          .maybeSingle();
-        if (promoted) current = promoted;
-      } else {
-        const { error: activateError } = await admin().rpc("approve_table_activation", {
-          p_tenant: g.session.tenantId,
-          p_session: sessionId,
-          p_actor: g.session.kind === "owner" ? g.session.subjectId : null,
-        });
-
-        if (activateError) {
-          const message = String(activateError.message ?? "");
-          if (message.includes("ITEMS_UNAVAILABLE:")) {
-            return json(
-              req,
-              { error: `These dishes are no longer available: ${message.split("ITEMS_UNAVAILABLE:")[1]}`, code: "items_unavailable" },
-              409,
-            );
-          }
-          if (message.includes("SESSION_")) {
-            return json(req, { error: "That table session has already ended.", code: "session_ended" }, 409);
-          }
-          return json(req, { error: message || "Could not accept the table." }, 500);
-        }
-
-        const { data: fresh, error: freshError } = await db
-          .from("orders")
-          .select(ORDER_SELECT)
-          .eq("id", id)
-          .eq("tenant_id", g.session.tenantId)
-          .maybeSingle();
-        if (freshError) return json(req, { error: freshError.message }, 500);
-        if (fresh) current = fresh;
-
-        for (const sibling of (await releasedSiblings(g.session.tenantId, sessionId))) {
-          await publishOrderEvent({
-            type: "ORDER_UPDATED",
-            tenantId: g.session.tenantId,
-            order: sibling,
-            sessionToken: await sessionTokenFor(sibling),
-          });
-        }
-      }
-    }
-    // ── Start Preparing on a held order accepts the table first ────────────
-    // A held order is one nobody has accepted the table for. The kitchen
-    // pressing "Start Preparing" is that acceptance, so it runs the same
-    // table-wide RPC the POS Accept button uses: atomic, idempotent, and it
-    // releases every held order on the table — not just this one.
-    //
-    // It needs the floor key as well as the kitchen key: cooking food nobody
-    // accepted is exactly the decision this guard exists for.
-    if (target === "PREPARING" && current.status === "PENDING_ACTIVATION") {
-      // An order rung up at the till has a table but no diner session: there
-      // is nobody to accept, and nothing to release — the staff member holding
-      // the button is the acceptance. It is simply promoted.
-      const sessionId = (current as any).table_session_id;
-      if (!sessionId) {
-        const { error: promoteError } = await db
-          .from("orders")
-          .update({ status: "PENDING", updated_at: new Date().toISOString() })
-          .eq("id", id)
-          .eq("tenant_id", g.session.tenantId)
-          .eq("status", "PENDING_ACTIVATION");
-        if (promoteError) return json(req, { error: promoteError.message }, 500);
-
-        const { data: promoted } = await db
-          .from("orders")
-          .select(ORDER_SELECT)
-          .eq("id", id)
-          .eq("tenant_id", g.session.tenantId)
-          .maybeSingle();
-        if (promoted) current = promoted;
-      } else {
-        if (!hasEffectivePermission(perms, "table-sessions.manage")) {
-          return json(
-            req,
-            {
-              error: "This table has not been accepted yet. Ask someone who can manage the floor to accept it.",
-              code: "activation_required",
-            },
-            403,
-          );
-        }
-      }
-
-      if (sessionId) {
-        const { error: activateError } = await admin().rpc("approve_table_activation", {
-          p_tenant: g.session.tenantId,
-          p_session: sessionId,
-          p_actor: g.session.kind === "owner" ? g.session.subjectId : null,
-        });
-
-        if (activateError) {
-          const message = String(activateError.message ?? "");
-          if (message.includes("ITEMS_UNAVAILABLE:")) {
-            return json(
-              req,
-              { error: `These dishes are no longer available: ${message.split("ITEMS_UNAVAILABLE:")[1]}`, code: "items_unavailable" },
-              409,
-            );
-          }
-          if (message.includes("SESSION_")) {
-            return json(req, { error: "That table session has already ended.", code: "session_ended" }, 409);
-          }
-          return json(req, { error: message || "Could not accept the table." }, 500);
-        }
-
-        // The approval released this order (and its siblings) to PENDING; read
-        // the row again so the transition below runs against the new state.
-        const { data: fresh, error: freshError } = await db
-          .from("orders")
-          .select(ORDER_SELECT)
-          .eq("id", id)
-          .eq("tenant_id", g.session.tenantId)
-          .maybeSingle();
-        if (freshError) return json(req, { error: freshError.message }, 500);
-        if (fresh) current = fresh;
-
-        for (const sibling of (await releasedSiblings(g.session.tenantId, sessionId))) {
-          await publishOrderEvent({
-            type: "ORDER_UPDATED",
-            tenantId: g.session.tenantId,
-            order: sibling,
-            sessionToken: await sessionTokenFor(sibling),
-          });
-        }
-      }
+    if (current.status === "PENDING_ACTIVATION" && (target === "PENDING" || target === "PREPARING")) {
+      return json(req, { error: "Accept this order before starting preparation.", code: "activation_required" }, 409);
     }
 
     if (kot !== undefined) {

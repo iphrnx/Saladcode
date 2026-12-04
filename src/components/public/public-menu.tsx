@@ -726,6 +726,7 @@ export function PublicMenu() {
       })
       .on('broadcast', { event: 'TABLE_ACTIVATED' }, () => {
         setActivation('ACTIVE')
+        setOrdersRefreshKey((k) => k + 1)
       })
       .subscribe((status: string) => {
         isRealtimeConnectedRef.current = status === 'SUBSCRIBED'
@@ -822,7 +823,7 @@ export function PublicMenu() {
 
           let data = await res.json().catch(() => null)
 
-          if (!res.ok && stored && mapped) {
+          if (!res.ok && stored && mapped && ['SESSION_INVALID', 'SESSION_ENDED', 'SESSION_EXPIRED'].includes(data?.code)) {
             removeStoredDinerSession(mapped.restaurantId, mapped.tableId)
             stored = null
             res = await edgeFetch(`/api/table-session/validate?table=${encodeURIComponent(qrToken)}`)
@@ -908,6 +909,12 @@ export function PublicMenu() {
         if (cancelled) return
 
         if (!res.ok) {
+          if (!['SESSION_INVALID', 'SESSION_ENDED', 'SESSION_EXPIRED'].includes(data?.code)) {
+            setError(data?.error || 'Could not verify your session. Please try again.')
+            setSessionState('invalid')
+            setLoading(false)
+            return
+          }
           removeStoredDinerSession(anyStored.restaurantId, anyStored.tableId)
           setSessionHasOrder(Boolean(data?.hasOrder))
           setReviewsEnabled(data?.reviewsEnabled !== false)
@@ -1180,13 +1187,7 @@ export function PublicMenu() {
           return
         }
         const next = (data.activationStatus ?? data.session?.activationStatus ?? 'ACTIVE') as typeof activation
-        setActivation((prev) => {
-          if (prev === 'PENDING' && next === 'ACTIVE') {
-            setAwaitingActivation(false)
-            toast.success('Your table is ready — your order is with the kitchen.', { duration: 3000 })
-          }
-          return next
-        })
+        setActivation(next)
       } catch {
         // network blips are ignored; adaptive schedule will retry
       } finally {
@@ -1671,7 +1672,6 @@ export function PublicMenu() {
       setAwaitingActivation(true)
       toast.success('Order sent — waiting for the restaurant to accept your table', { duration: 3500 })
     } else {
-      setAwaitingActivation(false)
       toast.success('Order placed!', { duration: 2500 })
     }
     return true
@@ -1945,6 +1945,7 @@ export function PublicMenu() {
               {error}
             </p>
           )}
+          {!ended && error && <Button className="mt-3" variant="outline" onClick={() => setRevalidateNonce(n => n + 1)}>Try again</Button>}
 
           {/* The review card carries the "View Bill" link, so it only appears
               when the session actually has an order on it. A table can be
@@ -2106,6 +2107,7 @@ export function PublicMenu() {
                 <DinerOrderTracker
                   sessionToken={sessionToken}
                   refreshKey={ordersRefreshKey}
+                  onHeldOrdersChange={setAwaitingActivation}
                   currencySymbol={tenant.currencySymbol}
                 />
                 {tenant.phone && (
