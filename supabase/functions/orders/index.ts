@@ -1446,66 +1446,15 @@ async function rejectHeldOrder(req: Request, id: string): Promise<Response> {
   const reason = b?.reason ? String(b.reason).slice(0, 200) : null;
 
   const db = admin();
-  const { data: current } = await db
-    .from("orders")
-    .select("id, status, table_session_id")
-    .eq("id", id)
-    .eq("tenant_id", g.session.tenantId)
-    .maybeSingle();
-
-  if (!current) return json(req, { error: "Order not found" }, 404);
-  if (current.status !== "PENDING_ACTIVATION") {
-    return json(
-      req,
-      { error: "This order has already been accepted — cancel it instead.", code: "already_accepted" },
-      409,
-    );
+  const { data: result, error } = await db.rpc("reject_held_order", {
+    p_tenant: g.session.tenantId, p_order: id, p_actor: g.session.subjectId, p_reason: reason,
+  });
+  if (error?.code === "55P03") return json(req, { error: "The order is being updated. Try again.", code: "order_busy" }, 409);
+  if (error || !result) return json(req, { error: "Could not reject the order." }, 500);
+  if (result.code === "not_found") return json(req, { error: "Order not found" }, 404);
+  if (result.code === "already_accepted") {
+    return json(req, { error: "This order has already been accepted — cancel it instead.", code: "already_accepted" }, 409);
   }
-
-  const { error } = await db
-    .from("orders")
-    .update({
-      status: "CANCELLED",
-      updated_at: new Date().toISOString(),
-      cancellation_reason: reason ?? "Order not accepted by the restaurant",
-    })
-    .eq("id", id)
-    .eq("tenant_id", g.session.tenantId)
-    .eq("status", "PENDING_ACTIVATION");
-
-  if (error) return json(req, { error: error.message }, 500);
-
-  // If this session has no other active or pending orders, mark session ended & rejected
-  if (current.table_session_id) {
-    const { count: remainingOrders } = await db
-      .from("orders")
-      .select("id", { count: "exact", head: true })
-      .eq("tenant_id", g.session.tenantId)
-      .eq("table_session_id", current.table_session_id)
-      .neq("id", id)
-      .not("status", "in", "(CANCELLED,REJECTED)");
-
-    if (!remainingOrders) {
-      await db
-        .from("table_sessions")
-        .update({
-          status: "ENDED",
-          activation_status: "REJECTED",
-          ended_at: new Date().toISOString(),
-        })
-        .eq("id", current.table_session_id)
-        .eq("tenant_id", g.session.tenantId);
-    }
-  }
-
-  await db.from("security_logs").insert({
-    tenant_id: g.session.tenantId,
-    user_id: g.session.kind === "owner" ? g.session.subjectId : null,
-    actor_staff_id: g.session.kind === "staff" ? g.session.subjectId : null,
-    action: "ORDER_REJECTED",
-    user_agent: req.headers.get("user-agent") || "unknown",
-    meta: `Held order ${id} rejected${reason ? `: ${reason}` : ""}`,
-  }).then(() => {}).catch(() => {});
 
   const { data: fresh } = await db
     .from("orders")
@@ -1658,6 +1607,9 @@ async function update(req: Request, id: string | null): Promise<Response> {
   const wantsPayment = b.paymentMethod !== undefined || b.paymentStatus !== undefined;
   if (wantsPayment && !hasEffectivePermission(perms, "payments.collect")) {
     return refuse("payments.collect");
+  }
+  if (wantsPayment) {
+    return json(req, { error: "Collect payment on the sitting's bill.", code: "check_settlement_required" }, 409);
   }
   const wantsEdit =
     b.tableId !== undefined || b.customerName !== undefined || b.notes !== undefined;
@@ -1933,37 +1885,6 @@ async function update(req: Request, id: string | null): Promise<Response> {
         // after the meal, and an unpaid order must never become "paid" as a
         // side effect of moving through the kitchen.
       }
-    }
-  }
-  if (b.paymentMethod) data.payment_method = b.paymentMethod;
-  if (b.paymentStatus) {
-    const target = String(b.paymentStatus).toUpperCase();
-    const currentPayment = String(current.payment_status ?? "UNPAID").toUpperCase();
-    if (target === "PAID") {
-      if (currentPayment !== "PAID") {
-        // Recording a payment requires saying how it was paid — otherwise the
-        // bill can never show a method, and the books cannot be reconciled.
-        const method = b.paymentMethod || current.payment_method;
-        if (!method) {
-          return json(req, { error: "A payment method is required to record a payment." }, 400);
-        }
-        data.payment_status = "PAID";
-        data.payment_method = method;
-      }
-      // Already PAID → idempotent no-op (a double-tap on Pay is safe).
-    } else if (target === "UNPAID") {
-      if (currentPayment === "PAID") {
-        // Money never un-flows through a status write; a refund is a ledger
-        // event, not a flag flip.
-        return json(
-          req,
-          { error: "A paid order cannot be marked unpaid.", currentPaymentStatus: "PAID" },
-          409,
-        );
-      }
-      // Already UNPAID → no-op.
-    } else {
-      return json(req, { error: `Unknown payment status ${target}.` }, 400);
     }
   }
   if (b.tableId !== undefined) data.table_id = b.tableId || null;
@@ -2287,6 +2208,9 @@ async function addItem(req: Request, orderId: string): Promise<Response> {
     }
     if (msg.includes("ORDER_LIFECYCLE_CLOSED")) {
       return json(req, { error: "Cannot add items to a completed or cancelled order." }, 409);
+    }
+    if (msg.includes("SESSION_NOT_ACTIVE") || code === "55P03") {
+      return json(req, { error: "This sitting is no longer active or is being updated." }, 409);
     }
     if (msg.includes("ORDER_ALREADY_PAID")) {
       return json(req, { error: "Cannot add items to an order that is already paid and settled." }, 409);

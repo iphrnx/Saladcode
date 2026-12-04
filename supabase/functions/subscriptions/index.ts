@@ -1674,12 +1674,12 @@ async function verify(req: Request, tenantId: string): Promise<Response> {
       const { data: ledgerRow } = await db
         .from("subscription_payments")
         .select(
-          "id, amount, currency, status, payment_method, plan_id, billing_period, created_at, razorpay_payment_id, razorpay_order_id",
+          "id, amount, currency, status, payment_method, plan_id, billing_period, billing_period_start, billing_period_end, created_at, razorpay_payment_id, razorpay_order_id",
         )
         .eq("razorpay_payment_id", payment.id)
         .maybeSingle();
       if (ledgerRow) {
-        await issueInvoiceDocument(db, tenantId, ledgerRow, { periodStart: periodBase, periodEnd });
+        await issueInvoiceDocument(db, tenantId, ledgerRow);
       }
     } catch (e) {
       console.error("subscriptions verify: invoice issuance failed", (e as Error)?.message);
@@ -1704,76 +1704,21 @@ async function verify(req: Request, tenantId: string): Promise<Response> {
   const periodBase = paidUntil && paidUntil > now ? paidUntil : now;
   const periodEnd = purchasedPeriodEnd(periodBase, interval);
   const amountPaid = fromMinorUnits(payment.amount, payment.currency);
-  const mandateId = paymentMode === "autopay" ? (checkout.mandateId ?? subscriptionId) : null;
-  const mandateExpiresAt = paymentMode === "autopay" ? checkout.mandateExpiresAt : null;
-
-  // The ledger write comes first and is not optional. A payment that cannot be
-  // recorded is a payment the history, the receipts and the refunds all
-  // silently lose — this exact failure is why the first real checkout
-  // verified, activated and left an empty payment history behind. So the
-  // upsert is checked, and on failure nothing is activated: the checkout is
-  // still pending, the browser can safely retry, and the money has not been
-  // spent twice.
-  const { error: ledgerError } = await db
-    .from("subscription_payments")
-    .upsert(
-      {
-        tenant_id: tenantId,
-        // What was actually paid, not the plan's list price: the two are the
-        // same in the ordinary case, and recording the list price when they are
-        // not is how a ledger stops describing reality.
-        amount: amountPaid,
-        currency: payment.currency,
-        status: "succeeded",
-        // How the customer actually paid — card, upi, netbanking, wallet —
-        // from Razorpay's own record of the payment.
-        payment_method: (payment as any).method ?? "razorpay",
-        transaction_id: payment.id,
-        plan_id: checkout.planId,
-        billing_period: interval,
-        payment_mode: paymentMode,
-        mandate_id: mandateId,
-        mandate_expires_at: mandateExpiresAt,
-        // A pay-once year ends by itself; nothing may renew it. An autopay
-        // year renews only when Razorpay reports a charge that succeeded.
-        renewal_status: paymentMode === "pay_once" ? "not_applicable" : "scheduled",
-        razorpay_payment_id: payment.id,
-        razorpay_order_id: checkout.razorpayOrderId,
-        razorpay_subscription_id: subscriptionId,
-        razorpay_signature: razorpaySignature,
-        created_at: now.toISOString(),
-        updated_at: now.toISOString(),
-      },
-      { onConflict: "razorpay_payment_id" },
-    );
-  if (ledgerError) {
-    console.error("subscriptions verify: could not record the payment", ledgerError.message);
-    return json(
-      req,
-      {
-        error: "The payment was verified but could not be recorded. Nothing was activated — please try again in a moment.",
-        activated: false,
-        retryable: true,
-      },
-      503,
-    );
+  if (!subscriptionId) return json(req, { error: "Missing subscription reference", activated: false }, 400);
+  const { data: settled, error: settleError } = await db.rpc("finalize_recurring_subscription_payment", {
+    p_tenant: tenantId, p_mandate: subscriptionId, p_expected_link: tRow?.razorpay_subscription_id ?? null,
+    p_plan: checkout.planId, p_start: periodBase.toISOString(), p_end: periodEnd.toISOString(), p_allow_apply: true,
+    p_payment: { id: payment.id, order_id: payment.orderId, amount_minor: payment.amount, currency: payment.currency,
+      status: payment.status, method: (fetched.data as any).method, signature: razorpaySignature, mandate_end: checkout.mandateExpiresAt },
+  });
+  if (settleError || !["applied", "recorded", "already"].includes(settled?.outcome)) {
+    console.error("subscriptions verify: recurring finalization failed", settleError?.message ?? settled?.outcome);
+    return json(req, { error: "The payment could not be confirmed. Please retry.", activated: false, retryable: true }, 503);
   }
-
-  await db
-    .from("tenants")
-    .update({
-      plan: checkout.planId,
-      subscription_plan: checkout.planId,
-      subscription_status: "active",
-      subscription_started_at: now.toISOString(),
-      current_period_end: periodEnd,
-      cancel_at_period_end: false,
-      razorpay_subscription_id: subscriptionId,
-      subscription_razorpay_payment_id: payment.id,
-      billing_interval: interval,
-      payment_mode: paymentMode,
-    })
-    .eq("id", tenantId);
+  if (settled.outcome !== "applied") {
+    const plan = await resolvePlan(tenantId);
+    return json(req, { ok: true, activated: settled.activated === true, alreadyVerified: settled.outcome === "already", plan: publicPlan(plan) });
+  }
 
   /**
    * One restaurant, one billable mandate — enforced at the moment money
@@ -1855,19 +1800,6 @@ async function verify(req: Request, tenantId: string): Promise<Response> {
     console.error("subscriptions: activation email failed", (e as Error)?.message);
   }
 
-  // The checkout now names the payment that settled it. This is the record the
-  // next call reads to know it has already been applied.
-  await db
-    .from("subscription_checkouts")
-    .update({
-      status: "paid",
-      razorpay_payment_id: payment.id,
-      verified_amount: amountPaid,
-      verified_at: now.toISOString(),
-      updated_at: now.toISOString(),
-    })
-    .eq("razorpay_order_id", checkout.razorpayOrderId);
-
   await db.from("subscription_audit_logs").insert({
     tenant_id: tenantId,
     old_plan: null,
@@ -1892,12 +1824,12 @@ async function verify(req: Request, tenantId: string): Promise<Response> {
     const { data: ledgerRow } = await db
       .from("subscription_payments")
       .select(
-        "id, amount, currency, status, payment_method, plan_id, billing_period, created_at, razorpay_payment_id, razorpay_order_id",
+        "id, amount, currency, status, payment_method, plan_id, billing_period, billing_period_start, billing_period_end, created_at, razorpay_payment_id, razorpay_order_id",
       )
       .eq("razorpay_payment_id", payment.id)
       .maybeSingle();
     if (ledgerRow) {
-      await issueInvoiceDocument(db, tenantId, ledgerRow, { periodStart: periodBase, periodEnd });
+      await issueInvoiceDocument(db, tenantId, ledgerRow);
     }
   } catch (e) {
     console.error("subscriptions verify: invoice issuance failed", (e as Error)?.message);
@@ -2110,33 +2042,24 @@ async function upgrade(req: Request, tenantId: string): Promise<Response> {
 /** Cancel at the end of the period. The restaurant keeps what it paid for. */
 async function cancel(req: Request, tenantId: string): Promise<Response> {
   const db = admin();
-  const { data: tenant } = await db
-    .from("tenants")
-    .select("razorpay_subscription_id, subscription_plan, plan, current_period_end")
-    .eq("id", tenantId)
-    .maybeSingle();
-
-  if (!tenant?.razorpay_subscription_id) {
-    return json(req, { error: "There is no subscription to cancel." }, 400);
-  }
-
-  const result = await cancelSubscription(tenant.razorpay_subscription_id, true);
+  const { data: mandate, error: beginError } = await db.rpc("begin_mandate_cancellation", { p_tenant: tenantId });
+  if (beginError) return json(req, { error: "Could not prepare cancellation. Please retry." }, 503);
+  if (!mandate) return json(req, { error: "There is no subscription to cancel." }, 400);
+  const result = await cancelSubscription(mandate, true);
   if (!result.ok) {
-    return json(req, { error: `Razorpay would not cancel the subscription: ${result.error}` }, 400);
+    const live = await fetchSubscription(mandate);
+    // A generic scheduled change may be a plan switch, not cancellation.
+    const scheduled = live.ok && (live.data.cancel_at_cycle_end === true || live.data.cancel_at_cycle_end === 1);
+    if (!live.ok || (!scheduled && !["cancelled", "completed", "expired"].includes(String(live.data.status)))) {
+      return json(req, { error: `Razorpay would not cancel the subscription: ${result.error}` }, 400);
+    }
   }
-
-  await db
-    .from("tenants")
-    .update({ cancel_at_period_end: true, subscription_status: "cancelled" })
-    .eq("id", tenantId);
-
-  await db.from("subscription_audit_logs").insert({
-    tenant_id: tenantId,
-    old_plan: tenant.subscription_plan ?? tenant.plan,
-    new_plan: tenant.subscription_plan ?? tenant.plan,
-    change_type: "cancelled",
-    detail: { razorpaySubscriptionId: tenant.razorpay_subscription_id },
-  });
+  const { data: saved, error: saveError } = await db.rpc("finish_mandate_cancellation", { p_tenant: tenantId, p_mandate: mandate });
+  if (saveError || !saved) return json(req, { error: "Cancellation was not confirmed locally. Please retry." }, 503);
+  if (saved.outcome === "superseded") return json(req, { error: "This mandate has been replaced. The replacement was not cancelled." }, 409);
+  if (saved.outcome === "already") return json(req, { ok: true, cancelAtPeriodEnd: true });
+  if (saved.outcome !== "confirmed") return json(req, { error: "Cancellation could not be confirmed." }, 503);
+  const tenant = { subscription_plan: saved.plan, plan: saved.plan, current_period_end: saved.period_end };
 
   // "You won't be charged again, and you keep access until X" is the one thing
   // a customer wants in writing after pressing cancel.
@@ -2185,7 +2108,7 @@ async function invoice(req: Request, tenantId: string): Promise<Response> {
   const { data: payment, error: paymentError } = await db
     .from("subscription_payments")
     .select(
-      "id, tenant_id, amount, refunded_amount, currency, status, payment_method, plan_id, billing_period, created_at, razorpay_payment_id, razorpay_order_id",
+      "id, tenant_id, amount, refunded_amount, currency, status, payment_method, plan_id, billing_period, billing_period_start, billing_period_end, created_at, razorpay_payment_id, razorpay_order_id",
     )
     .eq("id", paymentId)
     .maybeSingle();
@@ -2334,10 +2257,16 @@ async function invoice(req: Request, tenantId: string): Promise<Response> {
   }
   const row = existing ?? await issueInvoiceDocument(db, tenantId, payment);
   if (!row) {
+    if (!payment.billing_period_start || !payment.billing_period_end) {
+      return json(req, { error: "The original billing period is unavailable for this payment.", code: "invoice_facts_unavailable" }, 409);
+    }
     return json(req, { error: "Could not issue the invoice just now. Please try again." }, 503);
   }
-  const bytes = await readStoredPdf(db, row.pdf_path)
-    ?? buildInvoicePdf(invoiceFactsFromRow(row, await sellerIdentity(db)));
+  const stored = await readStoredPdf(db, row.pdf_path);
+  if (!stored && (!row.seller_name || !row.period_start || !row.period_end)) {
+    return json(req, { error: "The original invoice facts are unavailable for regeneration.", code: "invoice_facts_unavailable" }, 409);
+  }
+  const bytes = stored ?? buildInvoicePdf(invoiceFactsFromRow(row));
   return pdfResponse(req, bytes, `Invoice-${row.invoice_number}.pdf`, download);
 }
 

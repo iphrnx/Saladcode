@@ -910,20 +910,19 @@ export function OrdersView() {
     }
   }
 
-  const updateStatus = async (order: Order, status: string, method?: string, kotNumber?: number) => {
+  const updateStatus = async (order: Order, status: string, kotNumber?: number) => {
     // One transition at a time per screen — a second tap while the first is in
     // flight would race the server's status machine.
     const busyKey = order.id + (kotNumber ? `-kot-${kotNumber}` : '') + status
     if (busy || busyRef.current) return false
     busyRef.current = busyKey
     setBusy(busyKey)
-    const retrySettlement = order.status === 'COMPLETED' && status === 'COMPLETED' && !method && !kotNumber
-    const confirmFirst = !method && ['PREPARING', 'READY', 'SERVED'].includes(status)
+    const retrySettlement = order.status === 'COMPLETED' && status === 'COMPLETED' && !kotNumber
+    const confirmFirst = ['PREPARING', 'READY', 'SERVED'].includes(status)
     // Optimistic: the card moves now and the button stops spinning as soon as
     // the server confirms — not after a whole-app reload, which is what the
-    // old `await refresh()` made the cashier watch. The payment fields ride
-    // along when this tap is the "Paid & Complete" one, because that dialog is
-    // where payment is recorded — the server never assumes it.
+    // old `await refresh()` made the cashier watch. Payments are collected
+    // separately against the check, never by an order status update.
     const optimisticUpdatedOrder: Order = {
       ...order,
       status: kotNumber ? order.status : status,
@@ -931,7 +930,6 @@ export function OrdersView() {
         !kotNumber || it.kotNumber === kotNumber ? { ...it, status } : it
       ),
       updatedAt: new Date().toISOString(),
-      ...(method ? { paymentMethod: method, paymentStatus: 'PAID' } : {}),
     }
     if (!retrySettlement && !confirmFirst) addOrUpdateOrder(optimisticUpdatedOrder, false, { force: true })
     if (!retrySettlement && !confirmFirst && detailOrderId === order.id) {
@@ -947,7 +945,6 @@ export function OrdersView() {
         body: JSON.stringify({
           status,
           ...(kotNumber ? { kotNumber } : {}),
-          ...(method ? { paymentMethod: method, paymentStatus: 'PAID' } : {}),
         }),
       })
       if (res.status === 503 && (await res.clone().json().catch(() => null))?.code === 'SITTING_SETTLEMENT_RETRY') {
@@ -998,10 +995,31 @@ export function OrdersView() {
   }
 
   const handlePay = async () => {
-    if (!payOrder) return
-    await updateStatus(payOrder, 'COMPLETED', paymentMethod)
-    setPayOrder(null)
-    setPaymentMethod('CASH')
+    if (!payOrder || busyRef.current) return
+    if (!payOrder.checkId || !payOrder.tableSessionId) {
+      toast.error('This order has no sitting bill to settle.')
+      return
+    }
+    const key = payOrder.id + 'COMPLETED'
+    busyRef.current = key
+    setBusy(key)
+    try {
+      const res = await edgeFetch(paymentMethod === 'CASH' ? '/api/bill/settle-cash' : '/api/bill/payment', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ checkId: payOrder.checkId, sessionId: payOrder.tableSessionId,
+          method: paymentMethod, idempotencyKey: `orders-${payOrder.checkId}-${paymentMethod}` }),
+      })
+      await failIfNotOk(res, 'the bill')
+      setPayOrder(null)
+      setPaymentMethod('CASH')
+      syncOrders()
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Could not settle the bill.')
+    } finally {
+      busyRef.current = null
+      setBusy(null)
+    }
   }
 
   const activeCount = orders.filter((o) =>
@@ -1225,7 +1243,7 @@ export function OrdersView() {
                 canCollectPay={canCollectPay}
                 canCancel={canCancel}
                 busy={busy === ticket.order.id + (ticket.isMultiKot ? `-kot-${ticket.kotNumber}` : '') + (actionForStatus(ticket.status ?? ticket.order.status)?.nextStatus || '')}
-                onUpdate={(next) => void updateStatus(ticket.order, next, undefined, ticket.isMultiKot ? ticket.kotNumber : undefined)}
+                onUpdate={(next) => void updateStatus(ticket.order, next, ticket.isMultiKot ? ticket.kotNumber : undefined)}
                 onPay={() => {
                   setPayOrder(ticket.order)
                   setPaymentMethod('CASH')

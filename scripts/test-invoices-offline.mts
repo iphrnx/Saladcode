@@ -111,7 +111,7 @@ const invoiceRow = {
 };
 
 section("the invoice document");
-const invFacts = invoiceFactsFromRow(invoiceRow, SELLER);
+const invFacts = invoiceFactsFromRow(invoiceRow);
 check("facts: number", invFacts.invoiceNumber === "INV-2026-27-00001");
 check("facts: status PAID", invFacts.status === "PAID");
 check("facts: period formatted", invFacts.periodStart === "30 Oct 2026" && invFacts.periodEnd === "29 Nov 2026", [invFacts.periodStart, invFacts.periodEnd]);
@@ -173,15 +173,17 @@ check("no address is fabricated without configuration", Array.isArray(seller.add
 check("no email is fabricated without configuration", seller.email === null || typeof seller.email === "string");
 check("no phone is fabricated without configuration", seller.phone === null || typeof seller.phone === "string");
 
-const withContact = invoiceFactsFromRow(invoiceRow, {
-  ...SELLER,
-  email: "billing@thesalad.in",
-  phone: "+91 90000 00000",
+const withContact = invoiceFactsFromRow({ ...invoiceRow,
+  seller_email: "billing@thesalad.in",
+  seller_phone: "+91 90000 00000",
 });
 const withContactPdf = Buffer.from(buildInvoicePdf(withContact)).toString("latin1");
 check("a configured seller email renders", withContactPdf.includes("(billing@thesalad.in) Tj"));
 check("a configured seller phone renders", withContactPdf.includes("(+91 90000 00000) Tj"));
 check("an unconfigured one leaves no placeholder", !inv.includes("(billing@") && !inv.includes("(+91 "));
+const regenerated = invoiceFactsFromRow({ ...invoiceRow, seller_address: null, seller_email: "", seller_phone: "" });
+check("regeneration preserves deliberately blank seller fields", regenerated.sellerAddressLines.length === 0 && !regenerated.sellerEmail && !regenerated.sellerPhone);
+check("regeneration keeps the issued period and identity", regenerated.periodStart === invFacts.periodStart && regenerated.periodEnd === invFacts.periodEnd && regenerated.invoiceNumber === invFacts.invoiceNumber);
 
 console.log(`\n${checks - failures}/${checks} checks passed`);
 process.exit(failures === 0 ? 0 : 1);

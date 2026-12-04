@@ -191,7 +191,9 @@ const make=(id,num,session,updatedAt,status='PENDING')=>({id,tenantId:'fixture',
   orderType:'DINE_IN',status,updatedAt,createdAt:t1,items:[],itemsTotal:100,total:100,discount:0,tax:0,paymentStatus:'UNPAID'});
 const pos=make('pos',10,'pos',t0), first=make('qr-first',11,'qr',t1), second=make('qr-repeat',12,'qr',t2);
 const makeSession=(id,dinerNumber)=>({id:id+'-session',tableId:table.id,status:'ACTIVE',startedAt:t0,endedAt:null,dinerNumber});
-const state=()=>({orders:[pos,first,...(sessionStorage.getItem('qr-repeat')?[second]:[])],tableSessions:{'pos-session':makeSession('pos',1),'qr-session':makeSession('qr',2)}});
+const manual=()=>location.search.includes('manual-accept');
+let manualStatus=null;
+const state=()=>({orders:[pos,...(!manual()?[first]:manualStatus?[{...first,status:manualStatus,updatedAt:manualStatus==='PENDING'?t2:t1}]:[]),...(sessionStorage.getItem('qr-repeat')?[second]:[])],tableSessions:{'pos-session':makeSession('pos',1),'qr-session':makeSession('qr',2)}});
 let staleNext=false, failNext=false, holdDelta=false, pendingDelta, pendingBootstrap, bootstrapCount=0;
 let settled=false;
 const endedState=()=>{
@@ -203,6 +205,8 @@ window.qrSync={
   counts:{delta:0,bootstrap:0},
   cursors:[],
   event(name){handlers[name]({payload:{order:{id:first.id,status:'PENDING',updatedAt:t1}}});},
+  holdQR(){manualStatus='PENDING_ACTIVATION';this.event('ACTIVATION_REQUESTED');},
+  acceptQR(){manualStatus='PENDING';this.event('ORDER_UPDATED');},
   stale(){staleNext=true;this.event('ORDER_UPDATED');},
   fail(){failNext=true;this.event('ORDER_UPDATED');},
   resume(){sessionStorage.setItem('qr-repeat','1');subscribed('SUBSCRIBED');},
@@ -438,6 +442,15 @@ try {
     await wait(() => js(`!document.querySelector('[role=dialog]')`))
   }
   if (qrMetadata) {
+    await cdp('Page.navigate', { url:`http://127.0.0.1:${addr.port}/?manual-accept` })
+    await wait(() => js(`window.qrSync?.counts.delta >= 1 && Boolean(document.querySelector('[data-order-row="pos"]'))`))
+    assert.equal(await js(`Boolean(document.querySelector('[data-order-row="qr-first"]'))`), false)
+    await js(`window.qrSync.holdQR()`)
+    await wait(() => js(`document.querySelector('[data-order-row="qr-first"]')?.textContent.includes('Awaiting Acceptance')`))
+    await js(`window.qrSync.acceptQR()`)
+    await wait(() => js(`document.querySelector('[data-order-row="qr-first"] button[aria-controls]')?.textContent.includes('Pending')`))
+    assert.equal(await js(`window.qrSync.counts.bootstrap`), 1)
+    console.log('PASS already-open Orders: held QR broadcast and acceptance reconcile without reload')
     await cdp('Page.navigate', { url:`http://127.0.0.1:${addr.port}/?qr-metadata` })
     await wait(() => js(`document.querySelector('[data-session-card="qr-session"] h3')?.textContent === 'Table 42 · Diner 2'`))
     assert.equal(await text('pos','h3'), 'Table 42 · Diner 1')

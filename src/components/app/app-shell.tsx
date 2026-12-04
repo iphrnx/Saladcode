@@ -141,18 +141,15 @@ function ShellContent() {
     }
   }, [error, router])
 
-  // A tenant whose setup never finished — or one with a saved setup draft —
-  // belongs in the wizard at the exact step it stopped, not in an empty
-  // dashboard with no way back to setup. Staff sessions are exempt: the
-  // wizard is an owner screen.
+  // Only unfinished setup returns an owner to the wizard. Completion wins
+  // over a stale draft in a cached bootstrap response.
   useEffect(() => {
     if (!data) return
     const payload = data as any
     if (payload.currentStaff) return
     const tenant = payload.tenant
     if (!tenant) return
-    const hasDraft = Boolean(payload.settings?.['onboarding_draft'])
-    if (tenant.onboardingDone === false || hasDraft) {
+    if (tenant.onboardingDone === false) {
       router.replace('/?view=onboarding')
     }
   }, [data, router])
