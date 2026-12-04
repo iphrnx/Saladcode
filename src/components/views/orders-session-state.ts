@@ -1,5 +1,7 @@
 export type ConfirmedRefund = { status: 'CONFIRMED'; amount: number; refundNumber: string }
 export type PendingRefund = { status: 'PENDING_CONFIRMATION'; amount: number; attemptKey?: string; canReconcile?: boolean }
+export const hasCancelledLines = (orders: readonly { status: string; items: readonly { status?: string | null }[] }[]) => orders.some(order =>
+  order.status === 'CANCELLED' || order.status === 'REJECTED' || order.items.some(item => item.status === 'CANCELLED' || item.status === 'REJECTED'))
 export type IssuedCheck = {
   checkId: string
   status: string
@@ -23,11 +25,11 @@ export function sessionFinancialState(sitting: {
   return { badge: 'Due', label: 'Due', amount: sitting.due, total: sitting.total } as const
 }
 
-export function canStartSessionRefund(issued: IssuedCheck | undefined, independentEnded: boolean) {
+export function canStartSessionRefund(issued: IssuedCheck | undefined, independentEnded: boolean, hasCancelledLines = false) {
   if (!independentEnded || !issued || issued.status !== 'PAID' || !issued.invoiceNumber || !issued.invoiceDate || !issued.closedAt ||
     issued.payments.length !== 1) return false
   const payment = issued.payments[0]
-  const available = issued.refund === null || (issued.refund?.status === 'PENDING_CONFIRMATION' &&
+  const available = (issued.refund === null && !hasCancelledLines) || (issued.refund?.status === 'PENDING_CONFIRMATION' &&
     Boolean(issued.refund.attemptKey || issued.refund.canReconcile) && issued.refund.amount === payment.amount)
   return available && payment.status === 'SUCCEEDED' && ['CASH', 'UPI', 'CARD'].includes(payment.method) &&
     payment.amount > 0 && payment.amount === issued.totals.total && issued.totals.paid === issued.totals.total

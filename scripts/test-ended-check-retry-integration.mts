@@ -579,6 +579,9 @@ if (!baseline) {
     const { refund: _originalRefund, ...originalDocument } = original
     assert.deepEqual(await orderDoc.json(), originalDocument, 'order-ID print links use the issued check')
     assert.equal((await refundRequest({ ...reserve, amount: 106 })).status, 400, 'no amount override or excess')
+    const scoped = await refundRequest({ ...reserve, orderId })
+    assert.equal(scoped.status, 409, 'never translate a ticket refund into a full-check refund')
+    assert.equal((await scoped.json()).code, 'REFUND_ALLOCATION_UNAVAILABLE')
     assert.equal((await refundRequest({ ...reserve, sessionId: sibling.session })).status, 404, 'different independent sitting')
     actorTenant = otherTenant
     assert.equal((await refundRequest(reserve)).status, 404)

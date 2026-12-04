@@ -327,7 +327,7 @@ function AddItemsDialog({
   return (
     <Dialog open={open} onOpenChange={(val) => !submitting && onOpenChange(val)}>
       <DialogContent
-        className={cn('flex max-h-[92dvh] w-[95vw] max-w-5xl flex-col gap-0 overflow-hidden rounded-2xl p-0 sm:max-h-[88dvh]', session && 'max-sm:inset-x-0 max-sm:top-auto max-sm:bottom-0 max-sm:w-full max-sm:max-w-none max-sm:translate-x-0 max-sm:translate-y-0 max-sm:rounded-b-none max-sm:data-[state=open]:slide-in-from-bottom sm:max-w-3xl')}
+        className={cn('flex max-h-[92dvh] w-[95vw] max-w-5xl flex-col gap-0 overflow-hidden rounded-2xl p-0 sm:max-h-[88dvh] sm:max-w-5xl', session && 'max-sm:inset-x-0 max-sm:top-auto max-sm:bottom-0 max-sm:w-full max-sm:max-w-none max-sm:translate-x-0 max-sm:translate-y-0 max-sm:rounded-b-none max-sm:data-[state=open]:slide-in-from-bottom')}
         showCloseButton={false}
       >
         {/* Header */}
@@ -371,9 +371,9 @@ function AddItemsDialog({
 
         {/* Main Content Area: Split 2-columns on desktop, stacked on mobile */}
         {session && <p className="mx-3 mt-3 rounded-lg bg-emerald-500/10 px-3 py-2 text-sm text-emerald-800 dark:text-emerald-200">Adding items to this active session as a new order.</p>}
-        <div className={cn('grid min-h-0 flex-1 grid-cols-1 overflow-hidden md:grid-cols-[minmax(0,1fr)_minmax(16rem,40%)]', session && 'max-md:block max-md:overflow-y-auto')}>
+        <div className="grid min-h-0 min-w-0 flex-1 grid-cols-1 content-start overflow-y-auto overscroll-contain md:grid-cols-[minmax(0,1fr)_minmax(16rem,34%)] md:grid-rows-[minmax(0,1fr)] md:content-stretch md:overflow-hidden">
           {/* Menu Selection Column */}
-          <div inert={submitting || Boolean(pendingAttempt)} className={cn('flex min-h-0 flex-col border-border/60 md:border-r', session && 'max-md:border-b')}>
+          <div inert={submitting || Boolean(pendingAttempt)} className="@container/menu flex min-h-0 min-w-0 flex-col border-b border-border/60 md:border-r md:border-b-0">
             {/* Search and Category Filter Toolbar */}
             <div className="space-y-2.5 border-b border-border/60 bg-muted/20 p-3 sm:p-4">
               <div className="relative">
@@ -415,7 +415,7 @@ function AddItemsDialog({
             </div>
 
             {/* Menu Items List */}
-            <div className="min-h-0 flex-1 overflow-y-auto p-3 sm:p-4 scrollbar-thin">
+            <div className="min-h-0 flex-1 p-3 sm:p-4 md:overflow-y-auto scrollbar-thin">
               {filteredItems.length === 0 ? (
                 <div className="flex h-48 flex-col items-center justify-center text-center text-muted-foreground">
                   <Utensils className="size-8 stroke-1 text-muted-foreground/60" />
@@ -423,7 +423,7 @@ function AddItemsDialog({
                   <p className="text-xs text-muted-foreground/80">Try adjusting your category or search term</p>
                 </div>
               ) : (
-                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                <div className="grid grid-cols-1 gap-2.5 @[32rem]/menu:grid-cols-2">
                   {filteredItems.map((item) => {
                     const itemLines = cart.filter((c) => c.menuItemId === item.id)
                     const inCartQty = itemLines.reduce((sum, c) => sum + c.quantity, 0)
@@ -447,7 +447,7 @@ function AddItemsDialog({
           </div>
 
           {/* Cart & Review Column */}
-          <div className="flex min-h-0 flex-col bg-card">
+          <div className="flex min-h-0 min-w-0 flex-col bg-card">
             <div className="flex items-center justify-between border-b border-border/60 px-4 py-3">
               <div className="flex items-center gap-2">
                 <ShoppingBag className="size-4 text-primary" />
@@ -459,7 +459,7 @@ function AddItemsDialog({
             </div>
 
             {/* Cart Lines Scrollable List */}
-            <div inert={submitting || Boolean(pendingAttempt)} className="min-h-0 flex-1 overflow-y-auto p-3 sm:p-4 scrollbar-thin">
+            <div inert={submitting || Boolean(pendingAttempt)} className="min-h-0 flex-1 p-3 sm:p-4 md:overflow-y-auto scrollbar-thin">
               {cart.length === 0 ? (
                 <div className="flex h-48 flex-col items-center justify-center text-center text-muted-foreground">
                   <ShoppingBag className="size-8 stroke-1 text-muted-foreground/50" />

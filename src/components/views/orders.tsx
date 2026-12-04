@@ -3,7 +3,8 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useApp, type CheckSummary, type Order, type OrderItem } from '@/components/app/data-context'
 import { reconcileOrderExpansion, toggleOrderExpansion, type OrderExpansion } from './order-expansion'
-import { canStartSessionRefund, mergeIssuedCheck, sessionFinancialState, type IssuedCheck } from './orders-session-state'
+import { canStartSessionRefund, hasCancelledLines, mergeIssuedCheck, sessionFinancialState, type IssuedCheck } from './orders-session-state'
+
 import { SessionDetailsDialog, SessionCancelDialog, SessionRefundDialog } from './orders-session-dialogs'
 import { cn } from '@/lib/utils'
 import { useT } from '@/lib/i18n'
@@ -341,15 +342,15 @@ export function OrdersView() {
   // Accepting or refusing a held order is a floor decision: nothing was cooked
   // and nothing was charged, so it needs the floor key, not `orders.cancel`.
   const canAcceptHeld = hasEffectivePermission(perms, 'table-sessions.manage')
-  const [acceptingId, setAcceptingId] = useState<string | null>(null)
   const [cancellingId, setCancellingId] = useState<string | null>(null)
   const [paymentMethod, setPaymentMethod] = useState<string>('CASH')
   const [busy, setBusy] = useState<string | null>(null)
+  const workLocks = useRef(new Set<string>())
+  const [workingOrders, setWorkingOrders] = useState<ReadonlySet<string>>(new Set())
   // `busy` is React state, so two clicks in the same tick both read null and
   // both fire. The ref is checked and set synchronously — it is the real
   // guard; the state only drives the spinner.
   const busyRef = useRef<string | null>(null)
-  const decidingRef = useRef(false)
   // The whole view is the scroll container. The title, the status tabs, the
   // search row and the cards move together, so the tabs scroll up and away with
   // the content instead of sitting above it — and because there is no second
@@ -840,13 +841,12 @@ export function OrdersView() {
    *
    * Accepting leaves this order Pending — cooking is a separate press.
    *
-   * One id in flight at a time: a second tap while the first is in flight is
-   * the same decision being made twice.
+   * Lock the targeted order until its decision is confirmed.
    */
   const decideHeld = async (order: Order, decision: 'accept' | 'reject') => {
-    if (decidingRef.current || busyRef.current) return
-    decidingRef.current = true
-    setAcceptingId(order.id)
+    if (workLocks.current.has(order.id) || busyRef.current) return
+    workLocks.current.add(order.id)
+    setWorkingOrders(new Set(workLocks.current))
     try {
       const res = await edgeFetch(`/api/orders/${order.id}/${decision}`, {
         method: 'POST',
@@ -876,8 +876,8 @@ export function OrdersView() {
     } catch (err) {
       toast.error(describeFailure(err, 'the order').message)
     } finally {
-      decidingRef.current = false
-      setAcceptingId(null)
+      workLocks.current.delete(order.id)
+      setWorkingOrders(new Set(workLocks.current))
     }
   }
 
@@ -917,11 +917,16 @@ export function OrdersView() {
     // One transition at a time per screen — a second tap while the first is in
     // flight would race the server's status machine.
     const busyKey = order.id + (kotNumber ? `-kot-${kotNumber}` : '') + status
-    if (busy || busyRef.current) return false
-    busyRef.current = busyKey
-    setBusy(busyKey)
     const retrySettlement = order.status === 'COMPLETED' && status === 'COMPLETED' && !kotNumber
     const confirmFirst = ['PREPARING', 'READY', 'SERVED'].includes(status)
+    if (busyRef.current || workLocks.current.has(order.id)) return false
+    if (confirmFirst) {
+      workLocks.current.add(order.id)
+      setWorkingOrders(new Set(workLocks.current))
+    } else {
+      busyRef.current = busyKey
+      setBusy(busyKey)
+    }
     // Optimistic: the card moves now and the button stops spinning as soon as
     // the server confirms — not after a whole-app reload, which is what the
     // old `await refresh()` made the cashier watch. Payments are collected
@@ -992,8 +997,13 @@ export function OrdersView() {
       }
       return false
     } finally {
-      busyRef.current = null
-      setBusy(null)
+      if (confirmFirst) {
+        workLocks.current.delete(order.id)
+        setWorkingOrders(new Set(workLocks.current))
+      } else {
+        busyRef.current = null
+        setBusy(null)
+      }
     }
   }
 
@@ -1179,7 +1189,7 @@ export function OrdersView() {
                 addTarget={targetFor(sitting)}
                 canCancel={canCancelSittingOrder}
                 canRefund={canRefund && canReadOrders}
-                paymentBusy={Boolean(busy || payOrder || paySitting || cancellingId || refundSittingKey)}
+                paymentBusy={sitting.orders.some(o => workingOrders.has(o.id) || busy?.startsWith(o.id) || payOrder?.id === o.id || cancellingId === o.id) || paySitting?.key === sitting.key || refundSittingKey === sitting.key}
                 onAddItems={() => {
                   if (!canCreateSessionOrder || !targetFor(sitting)) return
                   setAddItemsSittingKey(sitting.key); setAddItemsOrder(sitting.latest)
@@ -1191,8 +1201,8 @@ export function OrdersView() {
                   const bill = await readIssued(sitting.checkId).catch(() => null)
                   const checkId = sitting.checkId
                   if (bill) setIssuedBills(prev => ({ ...prev, [checkId]: mergeIssuedCheck(prev[checkId], bill) }))
-                  if (bill && canStartSessionRefund(bill, independentEnded(sitting))) setRefundSittingKey(sitting.key)
-                  else toast.error('This payment is not available for a full refund.')
+                  if (bill && canStartSessionRefund(bill, independentEnded(sitting), hasCancelledLines(sitting.orders))) setRefundSittingKey(sitting.key)
+                  else toast.error('No verified refundable payment is available for this selection.')
                 }}
                 onWorkOrder={(order) => {
                   if (order.status === 'PENDING_ACTIVATION') return void decideHeld(order, 'accept')
@@ -1200,7 +1210,7 @@ export function OrdersView() {
                   if (next && next !== 'COMPLETED') void updateStatus(order, next)
                 }}
                 onRejectHeld={(order) => void decideHeld(order, 'reject')}
-                orderActionBusy={Boolean(busy || acceptingId)}
+                orderActionBusy={(order) => workingOrders.has(order.id) || Boolean(busy?.startsWith(order.id))}
                 canWorkOrder={(order) => order.status === 'PENDING_ACTIVATION' ? canAcceptHeld :
                   order.status === 'PENDING' ? canPrepare : order.status === 'PREPARING' ? canReady : order.status === 'READY' && canServe}
                 onOpenOrders={openSitting}
@@ -1213,7 +1223,7 @@ export function OrdersView() {
                     sitting.checkId ? checks[sitting.checkId]?.status : undefined, sitting.orders,
                   ) : undefined}
                 onRetrySettlement={(order) => void updateStatus(order, 'COMPLETED')}
-                retryingSettlement={Boolean(busy)}
+                retryingSettlement={sitting.orders.some(o => busy?.startsWith(o.id))}
               />
             ))}
           </div>
@@ -1246,14 +1256,14 @@ export function OrdersView() {
                 canComplete={canComplete}
                 canCollectPay={canCollectPay}
                 canCancel={canCancel}
-                busy={busy === ticket.order.id + (ticket.isMultiKot ? `-kot-${ticket.kotNumber}` : '') + (actionForStatus(ticket.status ?? ticket.order.status)?.nextStatus || '')}
+                busy={workingOrders.has(ticket.order.id) || Boolean(busy?.startsWith(ticket.order.id))}
                 onUpdate={(next) => void updateStatus(ticket.order, next, ticket.isMultiKot ? ticket.kotNumber : undefined)}
                 onPay={() => {
                   setPayOrder(ticket.order)
                   setPaymentMethod('CASH')
                 }}
                 canAccept={canAcceptHeld}
-                accepting={acceptingId === ticket.order.id}
+                accepting={ticket.order.status === 'PENDING_ACTIVATION' && workingOrders.has(ticket.order.id)}
                 onAccept={() => void decideHeld(ticket.order, 'accept')}
                 onReject={() => void decideHeld(ticket.order, 'reject')}
               />
@@ -1648,10 +1658,10 @@ export function OrdersView() {
         canReady={!detailReadOnly && canReady}
         canServe={!detailReadOnly && canServe}
         canAccept={!detailReadOnly && canAcceptHeld}
-        accepting={detailOrder ? acceptingId === detailOrder.id : false}
+        accepting={detailOrder?.status === 'PENDING_ACTIVATION' && workingOrders.has(detailOrder.id)}
         canCancel={!detailReadOnly && isOwnerManagerOrCashier && (canCancel || canEditOrders)}
         cancelling={detailOrder ? cancellingId === detailOrder.id : false}
-        busy={detailOrder ? Boolean(busy && busy.startsWith(detailOrder.id)) : false}
+        busy={detailOrder ? workingOrders.has(detailOrder.id) || Boolean(busy?.startsWith(detailOrder.id)) : false}
         onAccept={() => !detailReadOnly && detailOrder && void decideHeld(detailOrder, 'accept')}
         onReject={() => !detailReadOnly && detailOrder && void decideHeld(detailOrder, 'reject')}
         onUpdate={(next) => !detailReadOnly && detailOrder && void updateStatus(detailOrder, next)}
@@ -2384,7 +2394,7 @@ function SittingCard({
   onOpenOrders: (sitting: Sitting) => void
   onWorkOrder: (order: Order) => void
   onRejectHeld: (order: Order) => void
-  orderActionBusy: boolean
+  orderActionBusy: (order: Order) => boolean
   canWorkOrder: (order: Order) => boolean
   onCompletePay: (sitting: Sitting) => void
   onBill: (sitting: Sitting, variant: 'bill' | 'receipt') => void
@@ -2517,7 +2527,7 @@ function SittingCard({
               {canRead && <DropdownMenuItem disabled={!issued} onSelect={() => onBill(sitting, 'receipt')}><Printer /> Print Receipt</DropdownMenuItem>}
               {(showCancel || canRefund) && (canRead || showAddItems) && <DropdownMenuSeparator />}
               {showCancel && <DropdownMenuItem disabled={paymentBusy} onSelect={onCancel} className="text-destructive"><Trash2 /> Cancel Order</DropdownMenuItem>}
-              {canRefund && <DropdownMenuItem disabled={paymentBusy || !canStartSessionRefund(issued, independentEnded(sitting))} onSelect={onRefund}><ReceiptText /> {issued?.refund?.status === 'PENDING_CONFIRMATION' && issued.refund.attemptKey ? 'Resume Refund' : issued?.refund?.status === 'PENDING_CONFIRMATION' && issued.refund.canReconcile ? 'Reconcile Refund' : 'Issue Refund'}</DropdownMenuItem>}
+              {canRefund && <DropdownMenuItem disabled={paymentBusy || !canStartSessionRefund(issued, independentEnded(sitting), hasCancelledLines(sitting.orders))} onSelect={onRefund}><ReceiptText /> {issued?.refund?.status === 'PENDING_CONFIRMATION' && issued.refund.attemptKey ? 'Resume Refund' : issued?.refund?.status === 'PENDING_CONFIRMATION' && issued.refund.canReconcile ? 'Reconcile Refund' : hasCancelledLines(sitting.orders) ? 'No verified refund for cancelled items' : 'Refund Full Invoice'}</DropdownMenuItem>}
             </DropdownMenuContent>
           </DropdownMenu>}
         </div>
@@ -2566,7 +2576,7 @@ function SittingCard({
             onToggle={() => setExpansion(toggleOrderExpansion(currentExpansion, order.id))}
             onWork={(active || onlyPendingActivation) && !sitting.paidOff && canWorkOrder(order) ? () => onWorkOrder(order) : undefined}
             onReject={order.status === 'PENDING_ACTIVATION' && (active || onlyPendingActivation) && !sitting.paidOff && canWorkOrder(order) ? () => onRejectHeld(order) : undefined}
-            workBusy={orderActionBusy}
+            workBusy={orderActionBusy(order)}
           />
         ))}
       </div>
@@ -2598,7 +2608,7 @@ function SittingCard({
           {active ? <div
             data-serve-chip
             className={cn(
-              'flex min-w-0 items-center justify-center gap-1 rounded-lg border px-1.5 py-1 text-center text-[11px] font-bold leading-tight',
+              'flex min-h-11 min-w-0 items-center justify-center gap-1 rounded-lg border px-1.5 py-1 text-center text-[11px] font-bold leading-tight',
               serviceComplete
                 ? 'border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-400/30 dark:bg-emerald-400/10 dark:text-emerald-200'
                 : 'border-orange-300/80 bg-orange-50 text-orange-900 dark:border-orange-400/35 dark:bg-orange-400/10 dark:text-orange-200',
@@ -2628,7 +2638,7 @@ function SittingCard({
               'h-auto min-h-11 min-w-0 gap-1 rounded-xl px-2.5 py-1.5 text-center text-xs font-bold leading-tight whitespace-normal transition-colors motion-reduce:transition-none',
               !active && 'col-span-full @[21rem]/session:col-span-1',
               canPay
-                ? 'border border-orange-700 bg-orange-700 text-white hover:bg-orange-800 cursor-pointer'
+                ? 'border border-primary bg-primary text-orange-950 hover:bg-primary/85 cursor-pointer'
                 : active
                   ? 'border border-border bg-muted text-muted-foreground dark:border-white/15 dark:bg-secondary shadow-none disabled:opacity-100 disabled:cursor-not-allowed'
                   : 'border border-border bg-card text-foreground hover:bg-secondary cursor-pointer shadow-xs',
@@ -2792,7 +2802,7 @@ function OrderRow({
 
           <span
             className={cn(
-              'ml-auto flex max-w-full items-center gap-1 rounded-full border px-1.5 py-0.5 text-[11px] font-semibold leading-tight',
+              'ml-auto flex min-h-6 max-w-full items-center gap-1 rounded-full border px-1.5 py-0.5 text-[11px] font-semibold leading-tight',
               order.status === 'PREPARING'
                 ? 'bg-blue-500/12 text-blue-700 border-blue-500/25 dark:bg-blue-500/15 dark:text-blue-300 dark:border-blue-500/30'
                 : ['PENDING', 'PENDING_ACTIVATION'].includes(order.status)
@@ -2938,14 +2948,14 @@ function OrderRow({
                 Note: {order.notes}
               </p>
             )}
-            {onWork && <div className="flex flex-wrap items-center justify-end border-t border-border/50">
+            <div className="flex min-h-11 flex-wrap items-center justify-end border-t border-border/50 [@media(pointer:fine)]:min-h-8" data-order-action-slot>
               {onReject && <Button type="button" variant="ghost" size="sm" className="min-h-11 px-2 text-xs [@media(pointer:fine)]:min-h-8" disabled={workBusy} onClick={onReject}>Reject</Button>}
-              <Button type="button" variant="ghost" size="sm" className="min-h-11 max-w-full px-1 py-0 hover:bg-transparent [@media(pointer:fine)]:min-h-8" disabled={workBusy} onClick={onWork}>
+              {onWork && <Button type="button" variant="ghost" size="sm" className="min-h-11 max-w-full px-1 py-0 hover:bg-transparent [@media(pointer:fine)]:min-h-8" disabled={workBusy} onClick={onWork}>
                 <span className="rounded-md border border-primary/25 bg-primary/8 px-2 py-0.5 text-xs font-semibold text-orange-800 dark:text-orange-200">
                   {order.status === 'PENDING_ACTIVATION' ? 'Accept' : t(actionForStatus(order.status)?.label ?? 'orders.title')}
                 </span>
-              </Button>
-            </div>}
+              </Button>}
+            </div>
           </div>
         </div>
       </div>
