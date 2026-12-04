@@ -386,12 +386,27 @@ function setStoredDinerSession(restaurantId: string, tableId: string, session: S
   }
 }
 
-function removeStoredDinerSession(restaurantId: string, tableId: string) {
+function removeStoredDinerSession(restaurantId: string, tableId: string, expectedToken?: string) {
   try {
+    if (expectedToken && getStoredDinerSession(restaurantId, tableId)?.sessionToken !== expectedToken) return
     localStorage.removeItem(getDinerStorageKey(restaurantId, tableId))
   } catch {
     /* ignore */
   }
+}
+
+const endedReviewKey = 'restro_ended_review'
+const isClosedSessionCode = (code: unknown) => code === 'SESSION_INVALID' || code === 'SESSION_ENDED' || code === 'SESSION_EXPIRED'
+
+function saveEndedReview(session: CachedDinerSession, sessionId: string) {
+  try {
+    localStorage.setItem(endedReviewKey, JSON.stringify({ ...session, sessionId }))
+    const url = new URL(window.location.href)
+    url.searchParams.delete('table')
+    url.searchParams.set('view', 'public-menu')
+    url.searchParams.set('review', sessionId)
+    window.history.replaceState(window.history.state, '', url)
+  } catch { /* the mounted review can still be used without storage */ }
 }
 
 function getStoredQrMap(qrToken: string): { restaurantId: string; tableId: string } | null {
@@ -651,19 +666,18 @@ export function PublicMenu() {
   // on the ended screen with hasOrder still unknown, ask the server once —
   // the same 403 payload the poll consumes already carries hasOrder, the
   // order id, and the review summary.
-  const endedBillProbeRef = useRef(false)
   useEffect(() => {
     if (sessionState !== 'ended' || sessionHasOrder !== null || !sessionToken) return
-    if (endedBillProbeRef.current) return
-    endedBillProbeRef.current = true
+    const controller = new AbortController()
     ;(async () => {
       try {
         const res = await edgeFetch(
           `/api/table-session/validate?tenantId=${encodeURIComponent(sessionTenantId || '')}&tableId=${encodeURIComponent(sessionTableId || '')}`,
-          { headers: { 'x-session-token': sessionToken } },
+          { headers: { 'x-session-token': sessionToken }, signal: controller.signal },
         )
         if (!res.ok) {
           const failed = await res.json().catch(() => null)
+          if (controller.signal.aborted || !isClosedSessionCode(failed?.code)) return
           setSessionHasOrder(Boolean(failed?.hasOrder))
           setReviewsEnabled(failed?.reviewsEnabled !== false)
           setAvgRating(typeof failed?.averageRating === 'number' ? failed.averageRating : null)
@@ -674,6 +688,7 @@ export function PublicMenu() {
         /* the ended screen without the probe's answer is what we already had */
       }
     })()
+    return () => controller.abort()
   }, [sessionState, sessionHasOrder, sessionToken, sessionTenantId, sessionTableId])
 
   // Listen on this diner's own topic, not the restaurant's.
@@ -687,8 +702,9 @@ export function PublicMenu() {
   const handleSessionTerminated = () => {
     const tId = tenant?.id || sessionTenantId
     const tblId = table?.id || sessionTableId
-    if (tId && tblId) {
-      removeStoredDinerSession(tId, tblId)
+    if (tId && tblId && sessionToken && sessionId) {
+      saveEndedReview({ token: sessionToken, tenantId: tId, tableId: tblId }, sessionId)
+      removeStoredDinerSession(tId, tblId, sessionToken)
     }
     lockDinerSession(setSessionState)
     setOrdersRefreshKey((k) => k + 1)
@@ -806,7 +822,21 @@ export function PublicMenu() {
         setError(null)
         setSessionState('activating')
 
-        const urlScanToken = new URLSearchParams(window.location.search).get('table')
+        const params = new URLSearchParams(window.location.search)
+        const urlScanToken = params.get('table')
+        const reviewId = params.get('review')
+        if (!urlScanToken && reviewId) {
+          const saved = JSON.parse(localStorage.getItem(endedReviewKey) ?? 'null')
+          if (saved?.sessionId !== reviewId || !saved.token || !saved.tenantId || !saved.tableId) {
+            setError('This review is not available in this browser.')
+            setSessionState('invalid')
+          } else {
+            setSessionHasOrder(null)
+            lockButKeepCredential(saved)
+          }
+          setLoading(false)
+          return
+        }
         if (urlScanToken) {
           pendingScanToken = urlScanToken
         }
@@ -823,8 +853,9 @@ export function PublicMenu() {
 
           let data = await res.json().catch(() => null)
 
-          if (!res.ok && stored && mapped && ['SESSION_INVALID', 'SESSION_ENDED', 'SESSION_EXPIRED'].includes(data?.code)) {
-            removeStoredDinerSession(mapped.restaurantId, mapped.tableId)
+          if (!res.ok && stored && mapped && isClosedSessionCode(data?.code)) {
+            if (cancelled) return
+            removeStoredDinerSession(mapped.restaurantId, mapped.tableId, stored.sessionToken)
             stored = null
             res = await edgeFetch(`/api/table-session/validate?table=${encodeURIComponent(qrToken)}`)
             data = await res.json().catch(() => null)
@@ -909,13 +940,14 @@ export function PublicMenu() {
         if (cancelled) return
 
         if (!res.ok) {
-          if (!['SESSION_INVALID', 'SESSION_ENDED', 'SESSION_EXPIRED'].includes(data?.code)) {
+          if (!isClosedSessionCode(data?.code)) {
             setError(data?.error || 'Could not verify your session. Please try again.')
             setSessionState('invalid')
             setLoading(false)
             return
           }
-          removeStoredDinerSession(anyStored.restaurantId, anyStored.tableId)
+          if (data?.code === 'SESSION_ENDED') saveEndedReview({ token: anyStored.sessionToken, tenantId: anyStored.restaurantId, tableId: anyStored.tableId }, anyStored.sessionId)
+          removeStoredDinerSession(anyStored.restaurantId, anyStored.tableId, anyStored.sessionToken)
           setSessionHasOrder(Boolean(data?.hasOrder))
           setReviewsEnabled(data?.reviewsEnabled !== false)
           setAvgRating(typeof data?.averageRating === 'number' ? data.averageRating : null)
@@ -1146,10 +1178,9 @@ export function PublicMenu() {
         if (!msg) return
         if (
           msg.type === 'SESSION_ENDED' &&
-          (!msg.tableId || !targetTableId || msg.tableId === targetTableId)
+          sessionId && msg.sessionId === sessionId
         ) {
-          lockDinerSession(setSessionState)
-          setCartOpen(false)
+          handleSessionTerminated()
         }
       }
     }
@@ -1171,12 +1202,12 @@ export function PublicMenu() {
         if (!res.ok) {
           if (res.status === 401 || res.status === 403) {
             const failed = await res.json().catch(() => null)
+            if (!isClosedSessionCode(failed?.code)) return
             setSessionHasOrder(Boolean(failed?.hasOrder))
             setReviewsEnabled(failed?.reviewsEnabled !== false)
             setAvgRating(typeof failed?.averageRating === 'number' ? failed.averageRating : null)
             setReviewCount(typeof failed?.reviewCount === 'number' ? failed.reviewCount : 0)
-            lockDinerSession(setSessionState)
-            setCartOpen(false)
+            handleSessionTerminated()
           }
           return
         }
@@ -1235,7 +1266,7 @@ export function PublicMenu() {
         window.removeEventListener('online', onVisibleOrOnline)
       }
     }
-  }, [sessionState, sessionToken, sessionTenantId, sessionTableId, tenant?.id, table?.id, activation])
+  }, [sessionState, sessionToken, sessionId, sessionTenantId, sessionTableId, tenant?.id, table?.id, activation])
 
 
   // ----- "The page is going away" beacon — a goodbye, not a verdict -----

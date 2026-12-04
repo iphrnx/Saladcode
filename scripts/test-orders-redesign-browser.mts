@@ -219,6 +219,15 @@ window.qrSync={
 let trackerReads=0, releaseTracker;
 window.dinerFixture={reads:()=>trackerReads, release:()=>releaseTracker?.()};
 export async function edgeFetch(path, options){
+  if (path.startsWith('/api/table-session/validate?')) {
+    const mode = localStorage.getItem('fixture-menu-mode');
+    const token = options?.headers?.['x-session-token'];
+    if (mode === 'offline') throw Error('Fixture network unavailable');
+    if (mode === 'unavailable') return Response.json({error:'Fixture service unavailable'}, {status:503});
+    if (mode === 'paid' && token) return Response.json({code:'SESSION_ENDED',hasOrder:true,orderId:first.id,reviewsEnabled:true}, {status:403});
+    return Response.json({tenant:{id:'fixture',name:'Recovery Cafe',currencySymbol:'₹'},table,
+      sessionStatus:token?'ACTIVE':'BROWSING',session:token?{id:'qr-session',token}:null,categories:[],menuItems:[]});
+  }
   if (path==='/api/orders/qr-first/accept' && options?.method==='POST' && manualStatus==='PENDING_ACTIVATION') {
     window.qrSync.acceptQR();
     return Response.json({ order: {...first,status:'PENDING',updatedAt:t2} });
@@ -252,7 +261,7 @@ export async function edgeFetch(path, options){
   return Response.json({}, {status:404});
 }`
 const bundled = await build({ stdin: { contents: qrMetadata
-  ? `import {useState} from 'react';import {createRoot} from 'react-dom/client';import {OrdersView} from './src/components/views/orders';import {AppDataProvider,useApp} from './src/components/app/data-context';import {DinerOrderTracker} from './src/components/public/diner-order-tracker';function Test(){const {refresh}=useApp();window.refreshWorkspace=refresh;return <OrdersView/>}function Tracker(){const [key,setKey]=useState(0);window.dinerSignal=()=>setKey(i=>i+1);return <DinerOrderTracker sessionToken="qr-tracker-fixture" refreshKey={key}/>;}createRoot(document.getElementById('root')).render(location.search.includes('diner-tracker')?<Tracker/>:<AppDataProvider><Test/></AppDataProvider>)`
+  ? `import {useState} from 'react';import {createRoot} from 'react-dom/client';import {OrdersView} from './src/components/views/orders';import {AppDataProvider,useApp} from './src/components/app/data-context';import {DinerOrderTracker} from './src/components/public/diner-order-tracker';import {PublicMenu} from './src/components/public/public-menu';function Test(){const {refresh}=useApp();window.refreshWorkspace=refresh;return <OrdersView/>}function Tracker(){const [key,setKey]=useState(0);window.dinerSignal=()=>setKey(i=>i+1);return <DinerOrderTracker sessionToken="qr-tracker-fixture" refreshKey={key}/>;}createRoot(document.getElementById('root')).render(location.search.includes('view=public-menu')?<PublicMenu/>:location.search.includes('diner-tracker')?<Tracker/>:<AppDataProvider><Test/></AppDataProvider>)`
   : `import {createRoot} from 'react-dom/client';import {Toaster} from 'sonner';import {OrdersView} from './src/components/views/orders';createRoot(document.getElementById('root')).render(<><OrdersView />{location.search.includes('inline') && <Toaster />}</>)`, loader: 'tsx', resolveDir: process.cwd() }, bundle: true, jsx: 'automatic', write: false, define: { 'process.env': '{}' }, plugins: [{ name: 'local-fixtures', setup(plugin) {
   if (qrMetadata) {
     plugin.onResolve({ filter: /^@\/lib\/(?:edge|supabase\/client)$/ }, () => ({ path: 'qr', namespace: 'test' }))
@@ -446,6 +455,35 @@ try {
     await wait(() => js(`!document.querySelector('[role=dialog]')`))
   }
   if (qrMetadata) {
+    const scan = `http://127.0.0.1:${addr.port}/?view=public-menu&table=fixture-qr`
+    await cdp('Page.navigate', { url:scan })
+    await wait(() => js(`document.body.innerText.includes('Recovery Cafe')`))
+    console.log('QR fixture: public menu loaded')
+    await js(`localStorage.setItem('restro_session:fixture:table',JSON.stringify({sessionId:'qr-session',sessionToken:'qr-tracker-fixture'}));localStorage.setItem('fixture-menu-mode','offline')`)
+    await cdp('Page.reload')
+    await wait(() => js(`document.body.innerText.includes('Fixture network unavailable')`))
+    console.log('QR fixture: failed refresh reached error view')
+    assert.ok(await js(`localStorage.getItem('restro_session:fixture:table')`))
+    await js(`localStorage.setItem('fixture-menu-mode','unavailable')`)
+    await click(textTarget('button','Try again'))
+    await wait(() => js(`document.body.innerText.includes('Fixture service unavailable')`))
+    console.log('QR fixture: 503 reached error view')
+    assert.ok(await js(`localStorage.getItem('restro_session:fixture:table')`))
+    await js(`localStorage.removeItem('fixture-menu-mode')`)
+    await click(textTarget('button','Try again'))
+    await wait(() => js(`document.body.innerText.includes('Recovery Cafe')`))
+    console.log('QR fixture: live session resumed')
+    await js(`new BroadcastChannel('the_salad_orders_sync').postMessage({type:'SESSION_ENDED',tableId:'table',sessionId:'other-session'})`)
+    await js(`localStorage.setItem('fixture-menu-mode','paid');window.dispatchEvent(new Event('online'))`)
+    await wait(() => js(`document.body.innerText.includes('View Bill') && location.search.includes('review=qr-session')`))
+    assert.equal(await js(`localStorage.getItem('restro_session:fixture:table')`), null)
+    await cdp('Page.reload')
+    await wait(() => js(`document.body.innerText.includes('View Bill')`))
+    await cdp('Page.navigate', { url:scan })
+    await wait(() => js(`document.body.innerText.includes('Recovery Cafe') && !location.search.includes('review=')`))
+    assert.equal(await js(`localStorage.getItem('restro_session:fixture:table')`), null)
+    await js(`localStorage.removeItem('fixture-menu-mode')`)
+    console.log('PASS QR recovery: network/503 preserve the credential, paid review survives refresh, and a fresh scan browses without the old credential')
     await cdp('Page.navigate', { url:`http://127.0.0.1:${addr.port}/?manual-accept` })
     await wait(() => js(`window.qrSync?.counts.delta >= 1 && Boolean(document.querySelector('[data-order-row="pos"]'))`))
     assert.equal(await js(`Boolean(document.querySelector('[data-order-row="qr-first"]'))`), false)
