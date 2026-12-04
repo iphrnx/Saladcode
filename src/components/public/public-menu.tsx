@@ -386,12 +386,27 @@ function setStoredDinerSession(restaurantId: string, tableId: string, session: S
   }
 }
 
-function removeStoredDinerSession(restaurantId: string, tableId: string) {
+function removeStoredDinerSession(restaurantId: string, tableId: string, expectedToken?: string) {
   try {
+    if (expectedToken && getStoredDinerSession(restaurantId, tableId)?.sessionToken !== expectedToken) return
     localStorage.removeItem(getDinerStorageKey(restaurantId, tableId))
   } catch {
     /* ignore */
   }
+}
+
+const endedReviewKey = 'restro_ended_review'
+const isClosedSessionCode = (code: unknown) => code === 'SESSION_INVALID' || code === 'SESSION_ENDED' || code === 'SESSION_EXPIRED'
+
+function saveEndedReview(session: CachedDinerSession, sessionId: string) {
+  try {
+    localStorage.setItem(`${endedReviewKey}:${sessionId}`, JSON.stringify({ ...session, sessionId }))
+    const url = new URL(window.location.href)
+    url.searchParams.delete('table')
+    url.searchParams.set('view', 'public-menu')
+    url.searchParams.set('review', sessionId)
+    window.history.replaceState(window.history.state, '', url)
+  } catch { /* the mounted review can still be used without storage */ }
 }
 
 function getStoredQrMap(qrToken: string): { restaurantId: string; tableId: string } | null {
@@ -500,6 +515,8 @@ export function PublicMenu() {
   // there is no bill to show for that. The server answers this on the same
   // call that discovers the session is over; null means "not known yet".
   const [sessionHasOrder, setSessionHasOrder] = useState<boolean | null>(null)
+  const [endedDetailsRetry, setEndedDetailsRetry] = useState(0)
+  const [endedDetailsFailed, setEndedDetailsFailed] = useState(false)
   const [sessionTenantId, setSessionTenantId] = useState<string | null>(null)
   const [sessionTableId, setSessionTableId] = useState<string | null>(null)
   // The review block on the ended screen. The server says whether the
@@ -651,30 +668,35 @@ export function PublicMenu() {
   // on the ended screen with hasOrder still unknown, ask the server once —
   // the same 403 payload the poll consumes already carries hasOrder, the
   // order id, and the review summary.
-  const endedBillProbeRef = useRef(false)
   useEffect(() => {
     if (sessionState !== 'ended' || sessionHasOrder !== null || !sessionToken) return
-    if (endedBillProbeRef.current) return
-    endedBillProbeRef.current = true
+    const controller = new AbortController()
+    setEndedDetailsFailed(false)
     ;(async () => {
       try {
         const res = await edgeFetch(
           `/api/table-session/validate?tenantId=${encodeURIComponent(sessionTenantId || '')}&tableId=${encodeURIComponent(sessionTableId || '')}`,
-          { headers: { 'x-session-token': sessionToken } },
+          { headers: { 'x-session-token': sessionToken }, signal: controller.signal },
         )
         if (!res.ok) {
           const failed = await res.json().catch(() => null)
-          setSessionHasOrder(Boolean(failed?.hasOrder))
-          setReviewsEnabled(failed?.reviewsEnabled !== false)
-          setAvgRating(typeof failed?.averageRating === 'number' ? failed.averageRating : null)
-          setReviewCount(typeof failed?.reviewCount === 'number' ? failed.reviewCount : 0)
-          if (failed?.orderId) setBillOrderId(failed.orderId)
+          if (controller.signal.aborted) return
+          if (isClosedSessionCode(failed?.code)) {
+            setSessionHasOrder(Boolean(failed?.hasOrder))
+            setReviewsEnabled(failed?.reviewsEnabled !== false)
+            setAvgRating(typeof failed?.averageRating === 'number' ? failed.averageRating : null)
+            setReviewCount(typeof failed?.reviewCount === 'number' ? failed.reviewCount : 0)
+            if (failed?.orderId) setBillOrderId(failed.orderId)
+            return
+          }
         }
+        if (!controller.signal.aborted) setEndedDetailsFailed(true)
       } catch {
-        /* the ended screen without the probe's answer is what we already had */
+        if (!controller.signal.aborted) setEndedDetailsFailed(true)
       }
     })()
-  }, [sessionState, sessionHasOrder, sessionToken, sessionTenantId, sessionTableId])
+    return () => controller.abort()
+  }, [sessionState, sessionHasOrder, sessionToken, sessionTenantId, sessionTableId, endedDetailsRetry])
 
   // Listen on this diner's own topic, not the restaurant's.
   //
@@ -687,8 +709,9 @@ export function PublicMenu() {
   const handleSessionTerminated = () => {
     const tId = tenant?.id || sessionTenantId
     const tblId = table?.id || sessionTableId
-    if (tId && tblId) {
-      removeStoredDinerSession(tId, tblId)
+    if (tId && tblId && sessionToken && sessionId) {
+      saveEndedReview({ token: sessionToken, tenantId: tId, tableId: tblId }, sessionId)
+      removeStoredDinerSession(tId, tblId, sessionToken)
     }
     lockDinerSession(setSessionState)
     setOrdersRefreshKey((k) => k + 1)
@@ -726,6 +749,7 @@ export function PublicMenu() {
       })
       .on('broadcast', { event: 'TABLE_ACTIVATED' }, () => {
         setActivation('ACTIVE')
+        setOrdersRefreshKey((k) => k + 1)
       })
       .subscribe((status: string) => {
         isRealtimeConnectedRef.current = status === 'SUBSCRIBED'
@@ -805,7 +829,22 @@ export function PublicMenu() {
         setError(null)
         setSessionState('activating')
 
-        const urlScanToken = new URLSearchParams(window.location.search).get('table')
+        const params = new URLSearchParams(window.location.search)
+        const urlScanToken = params.get('table')
+        const reviewId = params.get('review')
+        if (!urlScanToken && reviewId) {
+          const saved = JSON.parse(localStorage.getItem(`${endedReviewKey}:${reviewId}`) ?? localStorage.getItem(endedReviewKey) ?? 'null')
+          if (saved?.sessionId !== reviewId || !saved.token || !saved.tenantId || !saved.tableId) {
+            setError('This review is not available in this browser.')
+            setSessionState('invalid')
+          } else {
+            setSessionId(reviewId)
+            setSessionHasOrder(null)
+            lockButKeepCredential(saved)
+          }
+          setLoading(false)
+          return
+        }
         if (urlScanToken) {
           pendingScanToken = urlScanToken
         }
@@ -822,8 +861,9 @@ export function PublicMenu() {
 
           let data = await res.json().catch(() => null)
 
-          if (!res.ok && stored && mapped) {
-            removeStoredDinerSession(mapped.restaurantId, mapped.tableId)
+          if (!res.ok && stored && mapped && isClosedSessionCode(data?.code)) {
+            if (cancelled) return
+            removeStoredDinerSession(mapped.restaurantId, mapped.tableId, stored.sessionToken)
             stored = null
             res = await edgeFetch(`/api/table-session/validate?table=${encodeURIComponent(qrToken)}`)
             data = await res.json().catch(() => null)
@@ -908,7 +948,15 @@ export function PublicMenu() {
         if (cancelled) return
 
         if (!res.ok) {
-          removeStoredDinerSession(anyStored.restaurantId, anyStored.tableId)
+          if (!isClosedSessionCode(data?.code)) {
+            setError(data?.error || 'Could not verify your session. Please try again.')
+            setSessionState('invalid')
+            setLoading(false)
+            return
+          }
+          if (data?.code === 'SESSION_ENDED') saveEndedReview({ token: anyStored.sessionToken, tenantId: anyStored.restaurantId, tableId: anyStored.tableId }, anyStored.sessionId)
+          removeStoredDinerSession(anyStored.restaurantId, anyStored.tableId, anyStored.sessionToken)
+          setSessionId(anyStored.sessionId)
           setSessionHasOrder(Boolean(data?.hasOrder))
           setReviewsEnabled(data?.reviewsEnabled !== false)
           setAvgRating(typeof data?.averageRating === 'number' ? data.averageRating : null)
@@ -990,10 +1038,11 @@ export function PublicMenu() {
       const items = Array.isArray(parsed) ? parsed : []
       lastSyncedCartRef.current = { suffix: cartSuffix, items }
       cartRef.current = items
-      if (raw && Array.isArray(parsed)) setCart(parsed)
+      setCart(items)
     } catch {
       lastSyncedCartRef.current = { suffix: cartSuffix, items: [] }
       cartRef.current = []
+      setCart([])
     }
   }, [cartSuffix])
 
@@ -1139,10 +1188,9 @@ export function PublicMenu() {
         if (!msg) return
         if (
           msg.type === 'SESSION_ENDED' &&
-          (!msg.tableId || !targetTableId || msg.tableId === targetTableId)
+          sessionId && msg.sessionId === sessionId
         ) {
-          lockDinerSession(setSessionState)
-          setCartOpen(false)
+          handleSessionTerminated()
         }
       }
     }
@@ -1164,12 +1212,12 @@ export function PublicMenu() {
         if (!res.ok) {
           if (res.status === 401 || res.status === 403) {
             const failed = await res.json().catch(() => null)
+            if (!isClosedSessionCode(failed?.code)) return
             setSessionHasOrder(Boolean(failed?.hasOrder))
             setReviewsEnabled(failed?.reviewsEnabled !== false)
             setAvgRating(typeof failed?.averageRating === 'number' ? failed.averageRating : null)
             setReviewCount(typeof failed?.reviewCount === 'number' ? failed.reviewCount : 0)
-            lockDinerSession(setSessionState)
-            setCartOpen(false)
+            handleSessionTerminated()
           }
           return
         }
@@ -1180,13 +1228,7 @@ export function PublicMenu() {
           return
         }
         const next = (data.activationStatus ?? data.session?.activationStatus ?? 'ACTIVE') as typeof activation
-        setActivation((prev) => {
-          if (prev === 'PENDING' && next === 'ACTIVE') {
-            setAwaitingActivation(false)
-            toast.success('Your table is ready — your order is with the kitchen.', { duration: 3000 })
-          }
-          return next
-        })
+        setActivation(next)
       } catch {
         // network blips are ignored; adaptive schedule will retry
       } finally {
@@ -1234,7 +1276,7 @@ export function PublicMenu() {
         window.removeEventListener('online', onVisibleOrOnline)
       }
     }
-  }, [sessionState, sessionToken, sessionTenantId, sessionTableId, tenant?.id, table?.id, activation])
+  }, [sessionState, sessionToken, sessionId, sessionTenantId, sessionTableId, tenant?.id, table?.id, activation])
 
 
   // ----- "The page is going away" beacon — a goodbye, not a verdict -----
@@ -1671,7 +1713,6 @@ export function PublicMenu() {
       setAwaitingActivation(true)
       toast.success('Order sent — waiting for the restaurant to accept your table', { duration: 3500 })
     } else {
-      setAwaitingActivation(false)
       toast.success('Order placed!', { duration: 2500 })
     }
     return true
@@ -1680,6 +1721,8 @@ export function PublicMenu() {
   // The queue lifecycle follows the session or table: same scope (tenant + actorKey)
   // from first order to last, so a refresh mid-checkout resumes it.
   useEffect(() => {
+    // An archived credential is for the bill and review, not for checkout or cart migration.
+    if (sessionState !== 'active') return
     const effectiveTenantId = sessionTenantId || tenant?.id
     const currentQrToken = pendingScanToken || (typeof window !== 'undefined' ? new URLSearchParams(window.location.search).get('table') : null)
     const actorKey = sessionToken || (table?.id ? `table_${table.id}` : (currentQrToken ? `qr_${currentQrToken}` : null))
@@ -1715,6 +1758,13 @@ export function PublicMenu() {
       },
       onFailed: (error, entry, code) => {
         placingRef.current = false
+        if (code === 'SESSION_ENDED' && entry.payload?.tableSessionToken && entry.payload.tableSessionToken === sessionTokenRef.current) {
+          // Checkout can discover closure before Realtime or the heartbeat.
+          // Don't turn this ended sitting's failed checkout into a fresh cart.
+          q.retire(entry.key)
+          handleSessionTerminated()
+          return
+        }
         let workingCart = [...cartRef.current]
         if (entry.cartDeducted && Array.isArray(entry.payload?.items)) {
           const restored: CartItem[] = entry.payload.items.map((line: any) => {
@@ -1819,7 +1869,7 @@ export function PublicMenu() {
       window.removeEventListener('focus', retryMigration)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessionTenantId, tenant?.id, sessionToken, table?.id])
+  }, [sessionState, sessionTenantId, tenant?.id, sessionToken, table?.id])
 
   function closeSheet() {
     setCartOpen(false)
@@ -1831,6 +1881,10 @@ export function PublicMenu() {
 
   // Handle opening bill modal
   const handleOpenBill = async () => {
+    if (sessionToken && billOrderId) {
+      setBillOpen(true)
+      return
+    }
     try {
       const q = new URLSearchParams()
       if (placedOrderId) {
@@ -1945,6 +1999,13 @@ export function PublicMenu() {
               {error}
             </p>
           )}
+          {!ended && error && <Button className="mt-3" variant="outline" onClick={() => setRevalidateNonce(n => n + 1)}>Try again</Button>}
+          {ended && sessionHasOrder === null && endedDetailsFailed && (
+            <div className="mt-3 space-y-2 text-xs text-muted-foreground" role="status">
+              <p>Could not load the details for this visit.</p>
+              <Button variant="outline" onClick={() => setEndedDetailsRetry(n => n + 1)}>Try again</Button>
+            </div>
+          )}
 
           {/* The review card carries the "View Bill" link, so it only appears
               when the session actually has an order on it. A table can be
@@ -1955,9 +2016,14 @@ export function PublicMenu() {
               no bill button. */}
           {ended && sessionHasOrder === true && reviewsEnabled && (
             <SessionReviewCard
+              key={sessionId ?? 'ended'}
+              sessionId={sessionId}
               sessionToken={sessionToken}
               onViewBill={handleOpenBill}
             />
+          )}
+          {ended && sessionHasOrder === true && !reviewsEnabled && (
+            <Button className="mt-4" variant="outline" onClick={handleOpenBill}>View Bill</Button>
           )}
 
           {ended && sessionHasOrder === false && (
@@ -2106,6 +2172,7 @@ export function PublicMenu() {
                 <DinerOrderTracker
                   sessionToken={sessionToken}
                   refreshKey={ordersRefreshKey}
+                  onHeldOrdersChange={setAwaitingActivation}
                   currencySymbol={tenant.currencySymbol}
                 />
                 {tenant.phone && (
@@ -3037,9 +3104,11 @@ function BillReminder({ className }: { className?: string }) {
 }
 
 function SessionReviewCard({
+  sessionId,
   sessionToken,
   onViewBill,
 }: {
+  sessionId: string | null
   sessionToken: string | null
   onViewBill?: () => void
 }) {
@@ -3049,7 +3118,18 @@ function SessionReviewCard({
   const [name, setName] = useState('')
   const [selectedTags, setSelectedTags] = useState<string[]>([])
   const [submitting, setSubmitting] = useState(false)
-  const [submitted, setSubmitted] = useState(false)
+  const outcomeKey = sessionId ? `restro_review_outcome:${sessionId}` : null
+  const [outcome, setOutcome] = useState<'submitted' | 'dismissed' | null>(() => {
+    try {
+      const saved = outcomeKey && localStorage.getItem(outcomeKey)
+      return saved === 'submitted' || saved === 'dismissed' ? saved : null
+    } catch { return null }
+  })
+  const submitInFlight = useRef(false)
+  const finish = (result: 'submitted' | 'dismissed') => {
+    setOutcome(result)
+    try { if (outcomeKey) localStorage.setItem(outcomeKey, result) } catch {}
+  }
 
   const RATING_LABELS: Record<number, string> = {
     1: 'Disappointed 🙁',
@@ -3078,10 +3158,12 @@ function SessionReviewCard({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
+    if (outcome || submitInFlight.current) return
     if (!sessionToken) {
       toast.error('Your table session has ended. Please scan the QR code on your table again.')
       return
     }
+    submitInFlight.current = true
     setSubmitting(true)
     try {
       const res = await edgeFetch('/api/reviews', {
@@ -3101,14 +3183,19 @@ function SessionReviewCard({
         // Surface the server's reason (duplicate, collection paused) rather
         // than hiding it behind the generic toast.
         const data = await res.json().catch(() => null)
+        if (res.status === 409) {
+          finish('submitted')
+          return
+        }
         throw new Error(data?.error || 'Failed to submit review')
       }
-      setSubmitted(true)
+      finish('submitted')
       toast.success('Thank you for rating and reviewing your experience!')
     } catch (err) {
       const message = err instanceof Error ? err.message : ''
       toast.error(message && message !== 'Failed to submit review' ? message : 'Could not submit review. Please try again.')
     } finally {
+      submitInFlight.current = false
       setSubmitting(false)
     }
   }
@@ -3125,7 +3212,11 @@ function SessionReviewCard({
   }
 
 
-  if (submitted) {
+  if (outcome === 'dismissed') {
+    return <Button className="mt-4" variant="outline" onClick={handleViewBill}>View Bill</Button>
+  }
+
+  if (outcome === 'submitted') {
     return (
       <div className="mt-5 w-full rounded-2xl bg-amber-50/70 border border-amber-500/25/70 p-5 text-center animate-in fade-in zoom-in-95 duration-300">
         <div className="size-12 rounded-full bg-emerald-100 flex items-center justify-center mx-auto text-emerald-600 mb-2 shadow-xs">
@@ -3265,6 +3356,7 @@ function SessionReviewCard({
 
       {/* View Bill option */}
       <div className="mt-3 text-center">
+        <button type="button" disabled={submitting} onClick={() => finish('dismissed')} className="mr-4 text-xs text-muted-foreground underline">Skip Review</button>
         <button
           type="button"
           onClick={handleViewBill}

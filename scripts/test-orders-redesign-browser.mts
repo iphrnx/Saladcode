@@ -219,6 +219,32 @@ window.qrSync={
 let trackerReads=0, releaseTracker;
 window.dinerFixture={reads:()=>trackerReads, release:()=>releaseTracker?.()};
 export async function edgeFetch(path, options){
+  const dinerToken = options?.headers?.['x-session-token'];
+  if (path === '/api/bill/check?format=document') {
+    if (dinerToken !== 'qr-tracker-fixture' && dinerToken !== 'second-review-fixture') return Response.json({}, {status:403});
+    const invoiceNumber = dinerToken === 'qr-tracker-fixture' ? 'FINAL-DINER-ONE' : 'FINAL-DINER-TWO';
+    return Response.json({restaurant:{name:'Recovery Cafe'},invoiceNumber,billNumber:invoiceNumber,paymentStatus:'PAID',grandTotal:100,subtotal:100,taxBreakup:{totalTax:0},items:[],terms:[]});
+  }
+  if (path === '/api/reviews' && options?.method === 'POST') {
+    const token = JSON.parse(options.body).tableSessionToken;
+    const key = 'fixture-review-count:'+token;
+    const count = Number(localStorage.getItem(key) || 0);
+    localStorage.setItem(key, String(count+1));
+    return Response.json({}, {status:count ? 409 : 201});
+  }
+  if (path.startsWith('/api/table-session/validate?')) {
+    const mode = localStorage.getItem('fixture-menu-mode');
+    const token = options?.headers?.['x-session-token'];
+    if (mode === 'offline') throw Error('Fixture network unavailable');
+    if (mode === 'unavailable') return Response.json({error:'Fixture service unavailable'}, {status:503});
+    if (mode === 'paid' && token) return Response.json({code:'SESSION_ENDED',hasOrder:true,orderId:first.id,reviewsEnabled:true}, {status:403});
+    return Response.json({tenant:{id:'fixture',name:'Recovery Cafe',currencySymbol:'₹'},table,
+      sessionStatus:token?'ACTIVE':'BROWSING',session:token?{id:'qr-session',token}:null,categories:[],menuItems:[]});
+  }
+  if (path==='/api/orders/qr-first/accept' && options?.method==='POST' && manualStatus==='PENDING_ACTIVATION') {
+    window.qrSync.acceptQR();
+    return Response.json({ order: {...first,status:'PENDING',updatedAt:t2} });
+  }
   if (path==='/api/table-session/orders') {
     if (options?.headers['x-session-token'] !== 'qr-tracker-fixture') return Response.json({}, {status:401});
     const request=++trackerReads;
@@ -231,7 +257,7 @@ export async function edgeFetch(path, options){
     const rows=bootstrapCount>=3?endedState():bootstrapCount===1&&sessionStorage.getItem('qr-repeat')?state():{orders:[pos],tableSessions:{'pos-session':makeSession('pos',null)}};
     if(bootstrapCount===2)await new Promise(resolve=>{pendingBootstrap=resolve});
     return Response.json({ ...rows, serverTime:t0, snapshotStartedAt:t0, checks:{}, tables:[], menuItems:[], tenant:{id:'fixture',name:'Cafe',currencySymbol:'₹'},
-      realtimeTopic:'fixture-topic',settings:{pref_sound_alerts:'false'},permissions:['orders.view','orders.create'] });
+      realtimeTopic:'fixture-topic',settings:{pref_sound_alerts:'false'},permissions:['orders.view','orders.create','orders.prepare','table-sessions.manage'] });
   }
   if(path.startsWith('/api/orders/sync?')){
     window.qrSync.counts.delta++;
@@ -248,7 +274,7 @@ export async function edgeFetch(path, options){
   return Response.json({}, {status:404});
 }`
 const bundled = await build({ stdin: { contents: qrMetadata
-  ? `import {useState} from 'react';import {createRoot} from 'react-dom/client';import {OrdersView} from './src/components/views/orders';import {AppDataProvider,useApp} from './src/components/app/data-context';import {DinerOrderTracker} from './src/components/public/diner-order-tracker';function Test(){const {refresh}=useApp();window.refreshWorkspace=refresh;return <OrdersView/>}function Tracker(){const [key,setKey]=useState(0);window.dinerSignal=()=>setKey(i=>i+1);return <DinerOrderTracker sessionToken="qr-tracker-fixture" refreshKey={key}/>;}createRoot(document.getElementById('root')).render(location.search.includes('diner-tracker')?<Tracker/>:<AppDataProvider><Test/></AppDataProvider>)`
+  ? `import {useState} from 'react';import {createRoot} from 'react-dom/client';import {OrdersView} from './src/components/views/orders';import {AppDataProvider,useApp} from './src/components/app/data-context';import {DinerOrderTracker} from './src/components/public/diner-order-tracker';import {PublicMenu} from './src/components/public/public-menu';function Test(){const {refresh}=useApp();window.refreshWorkspace=refresh;return <OrdersView/>}function Tracker(){const [key,setKey]=useState(0);window.dinerSignal=()=>setKey(i=>i+1);return <DinerOrderTracker sessionToken="qr-tracker-fixture" refreshKey={key}/>;}createRoot(document.getElementById('root')).render(location.search.includes('view=public-menu')?<PublicMenu/>:location.search.includes('diner-tracker')?<Tracker/>:<AppDataProvider><Test/></AppDataProvider>)`
   : `import {createRoot} from 'react-dom/client';import {Toaster} from 'sonner';import {OrdersView} from './src/components/views/orders';createRoot(document.getElementById('root')).render(<><OrdersView />{location.search.includes('inline') && <Toaster />}</>)`, loader: 'tsx', resolveDir: process.cwd() }, bundle: true, jsx: 'automatic', write: false, define: { 'process.env': '{}' }, plugins: [{ name: 'local-fixtures', setup(plugin) {
   if (qrMetadata) {
     plugin.onResolve({ filter: /^@\/lib\/(?:edge|supabase\/client)$/ }, () => ({ path: 'qr', namespace: 'test' }))
@@ -442,13 +468,87 @@ try {
     await wait(() => js(`!document.querySelector('[role=dialog]')`))
   }
   if (qrMetadata) {
+    const scan = `http://127.0.0.1:${addr.port}/?view=public-menu&table=fixture-qr`
+    await cdp('Page.navigate', { url:scan })
+    await wait(() => js(`document.body.innerText.includes('Recovery Cafe')`))
+    console.log('QR fixture: public menu loaded')
+    await js(`localStorage.setItem('restro_session:fixture:table',JSON.stringify({sessionId:'qr-session',sessionToken:'qr-tracker-fixture'}));localStorage.setItem('fixture-menu-mode','offline')`)
+    await cdp('Page.reload')
+    await wait(() => js(`document.body.innerText.includes('Fixture network unavailable')`))
+    console.log('QR fixture: failed refresh reached error view')
+    assert.ok(await js(`localStorage.getItem('restro_session:fixture:table')`))
+    await js(`localStorage.setItem('fixture-menu-mode','unavailable')`)
+    await click(textTarget('button','Try again'))
+    await wait(() => js(`document.body.innerText.includes('Fixture service unavailable')`))
+    console.log('QR fixture: 503 reached error view')
+    assert.ok(await js(`localStorage.getItem('restro_session:fixture:table')`))
+    await js(`localStorage.removeItem('fixture-menu-mode')`)
+    await js(`localStorage.setItem('the-salad-cart-session-qr-tracker-fixture',JSON.stringify([{menuItemId:'fixture-item',name:'Previous diner draft',quantity:1,price:100}]))`)
+    await click(textTarget('button','Try again'))
+    await wait(() => js(`document.body.innerText.includes('Recovery Cafe')`))
+    await wait(() => js(`Boolean(document.querySelector('button[aria-label="Open cart"]'))`))
+    await cdp('Page.navigate', { url:'about:blank' })
+    await wait(() => js(`location.href === 'about:blank'`))
+    await cdp('Page.navigate', { url:scan })
+    await wait(() => js(`document.body.innerText.includes('Recovery Cafe') && Boolean(document.querySelector('button[aria-label="Open cart"]'))`))
+    assert.equal(await js(`JSON.parse(localStorage.getItem('restro_session:fixture:table')).sessionId`), 'qr-session')
+    console.log('QR fixture: live session resumed')
+    await js(`new BroadcastChannel('the_salad_orders_sync').postMessage({type:'SESSION_ENDED',tableId:'table',sessionId:'other-session'})`)
+    await js(`localStorage.setItem('fixture-menu-mode','paid');window.dispatchEvent(new Event('online'))`)
+    await wait(() => js(`document.body.innerText.includes('View Bill') && location.search.includes('review=qr-session')`))
+    assert.equal(await js(`localStorage.getItem('restro_session:fixture:table')`), null)
+    await js(`localStorage.setItem('fixture-menu-mode','unavailable')`)
+    await cdp('Page.reload')
+    await wait(() => js(`document.body.innerText.includes('Could not load the details for this visit.')`))
+    assert.equal(await js(`Boolean(document.querySelector('button[aria-label="Open cart"]'))`), false)
+    await js(`localStorage.setItem('fixture-menu-mode','paid')`)
+    await click(textTarget('button','Try again'))
+    await wait(() => js(`document.body.innerText.includes('View Bill')`))
+    const reviewUrl = await js('location.href')
+    await click(textTarget('button','Submit Review'))
+    await wait(() => js(`document.body.innerText.includes('Review Submitted!')`))
+    await click(textTarget('button','View Bill'))
+    await inDialog('FINAL-DINER-ONE')
+    await closeDialog()
+    await cdp('Page.navigate', { url:'about:blank' })
+    await wait(() => js(`location.href === 'about:blank'`))
+    await cdp('Page.navigate', { url:reviewUrl })
+    await wait(() => js(`document.body.innerText.includes('Review Submitted!')`))
+    assert.equal(await js(`localStorage.getItem('fixture-review-count:qr-tracker-fixture')`), '1')
+    await click(textTarget('button','View Bill'))
+    await inDialog('FINAL-DINER-ONE')
+    await closeDialog()
+    const secondReviewUrl = reviewUrl.replace('review=qr-session','review=second-review')
+    await js(`localStorage.setItem('restro_ended_review:second-review',JSON.stringify({sessionId:'second-review',token:'second-review-fixture',tenantId:'fixture',tableId:'table'}))`)
+    await cdp('Page.navigate', { url:secondReviewUrl })
+    await wait(() => js(`Boolean(${textTarget('button','Skip Review')})`))
+    await click(textTarget('button','Skip Review'))
+    await cdp('Page.reload')
+    await wait(() => js(`Boolean(${textTarget('button','View Bill')}) && !(${textTarget('button','Submit Review')})`))
+    await click(textTarget('button','View Bill'))
+    await inDialog('FINAL-DINER-TWO')
+    assert.equal(await js(`localStorage.getItem('fixture-review-count:second-review-fixture')`), null)
+    await closeDialog()
+    await cdp('Page.navigate', { url:scan })
+    await wait(() => js(`document.body.innerText.includes('Recovery Cafe') && !location.search.includes('review=')`))
+    assert.equal(await js(`localStorage.getItem('restro_session:fixture:table')`), null)
+    assert.equal(await js(`Boolean(document.querySelector('button[aria-label="Open cart"]'))`), false)
+    await js(`localStorage.removeItem('fixture-menu-mode')`)
+    console.log('PASS QR recovery: retry, reopened final invoice, one-time review and dismissal, independent invoices, and empty cart on fresh scan')
     await cdp('Page.navigate', { url:`http://127.0.0.1:${addr.port}/?manual-accept` })
     await wait(() => js(`window.qrSync?.counts.delta >= 1 && Boolean(document.querySelector('[data-order-row="pos"]'))`))
     assert.equal(await js(`Boolean(document.querySelector('[data-order-row="qr-first"]'))`), false)
     await js(`window.qrSync.holdQR()`)
     await wait(() => js(`document.querySelector('[data-order-row="qr-first"]')?.textContent.includes('Awaiting Acceptance')`))
-    await js(`window.qrSync.acceptQR()`)
+    const heldRow = '[data-order-row="qr-first"]'
+    if (await js(`document.querySelector('${heldRow} button[aria-controls]')?.getAttribute('aria-expanded') === 'false'`)) {
+      await click(`document.querySelector('${heldRow} button[aria-controls]')`)
+    }
+    await wait(() => js(`Boolean(${textTarget(`${heldRow} button`, 'Reject')})`))
+    await click(textTarget(`${heldRow} button`, 'Accept'))
     await wait(() => js(`document.querySelector('[data-order-row="qr-first"] button[aria-controls]')?.textContent.includes('Pending')`))
+    await wait(() => js(`Boolean(${textTarget(`${heldRow} button`, 'Start Preparing')})`))
+    assert.equal(await js(`document.querySelector('${heldRow} button[aria-controls]')?.getAttribute('aria-expanded')`), 'true')
     assert.equal(await js(`window.qrSync.counts.bootstrap`), 1)
     console.log('PASS already-open Orders: held QR broadcast and acceptance reconcile without reload')
     await cdp('Page.navigate', { url:`http://127.0.0.1:${addr.port}/?qr-metadata` })

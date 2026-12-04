@@ -349,6 +349,7 @@ export function OrdersView() {
   // both fire. The ref is checked and set synchronously — it is the real
   // guard; the state only drives the spinner.
   const busyRef = useRef<string | null>(null)
+  const decidingRef = useRef(false)
   // The whole view is the scroll container. The title, the status tabs, the
   // search row and the cards move together, so the tabs scroll up and away with
   // the content instead of sitting above it — and because there is no second
@@ -837,15 +838,14 @@ export function OrdersView() {
   /**
    * Accept or refuse one held order.
    *
-   * Accepting releases the whole table (the server runs the same table-wide
-   * RPC the POS uses) and leaves this order Pending — cooking is a separate
-   * press. Refusing cancels only this order and touches nothing else.
+   * Accepting leaves this order Pending — cooking is a separate press.
    *
    * One id in flight at a time: a second tap while the first is in flight is
    * the same decision being made twice.
    */
   const decideHeld = async (order: Order, decision: 'accept' | 'reject') => {
-    if (acceptingId) return
+    if (decidingRef.current || busyRef.current) return
+    decidingRef.current = true
     setAcceptingId(order.id)
     try {
       const res = await edgeFetch(`/api/orders/${order.id}/${decision}`, {
@@ -860,11 +860,13 @@ export function OrdersView() {
       }
       const body = await res.json().catch(() => null)
       const updatedOrder = body?.order ?? (body?.id ? body : null)
-      if (updatedOrder) {
-        addOrUpdateOrder(updatedOrder, false, { force: true })
+      if (updatedOrder?.id === order.id && updatedOrder.status !== 'PENDING_ACTIVATION') {
+        addOrUpdateOrder(updatedOrder, false)
         if (detailOrderId === order.id) setFallbackDetailOrder(updatedOrder)
       } else {
-        refresh()
+        syncOrders()
+        toast.error('Could not confirm the order decision. Please try again.')
+        return
       }
       toast.success(
         decision === 'accept'
@@ -874,6 +876,7 @@ export function OrdersView() {
     } catch (err) {
       toast.error(describeFailure(err, 'the order').message)
     } finally {
+      decidingRef.current = false
       setAcceptingId(null)
     }
   }
@@ -1192,11 +1195,12 @@ export function OrdersView() {
                   else toast.error('This payment is not available for a full refund.')
                 }}
                 onWorkOrder={(order) => {
-                  if (order.status === 'PENDING_ACTIVATION') return openOrderDetail(order)
+                  if (order.status === 'PENDING_ACTIVATION') return void decideHeld(order, 'accept')
                   const next = actionForStatus(order.status)?.nextStatus
                   if (next && next !== 'COMPLETED') void updateStatus(order, next)
                 }}
-                orderActionBusy={Boolean(busy)}
+                onRejectHeld={(order) => void decideHeld(order, 'reject')}
+                orderActionBusy={Boolean(busy || acceptingId)}
                 canWorkOrder={(order) => order.status === 'PENDING_ACTIVATION' ? canAcceptHeld :
                   order.status === 'PENDING' ? canPrepare : order.status === 'PREPARING' ? canReady : order.status === 'READY' && canServe}
                 onOpenOrders={openSitting}
@@ -2345,6 +2349,7 @@ function SittingCard({
   onRefund,
   onOpenOrders,
   onWorkOrder,
+  onRejectHeld,
   orderActionBusy,
   canWorkOrder,
   onCompletePay,
@@ -2378,6 +2383,7 @@ function SittingCard({
   onRefund: () => void
   onOpenOrders: (sitting: Sitting) => void
   onWorkOrder: (order: Order) => void
+  onRejectHeld: (order: Order) => void
   orderActionBusy: boolean
   canWorkOrder: (order: Order) => boolean
   onCompletePay: (sitting: Sitting) => void
@@ -2559,6 +2565,7 @@ function SittingCard({
             expanded={currentExpansion.openId === order.id}
             onToggle={() => setExpansion(toggleOrderExpansion(currentExpansion, order.id))}
             onWork={(active || onlyPendingActivation) && !sitting.paidOff && canWorkOrder(order) ? () => onWorkOrder(order) : undefined}
+            onReject={order.status === 'PENDING_ACTIVATION' && (active || onlyPendingActivation) && !sitting.paidOff && canWorkOrder(order) ? () => onRejectHeld(order) : undefined}
             workBusy={orderActionBusy}
           />
         ))}
@@ -2711,6 +2718,7 @@ function OrderRow({
   expanded,
   onToggle,
   onWork,
+  onReject,
   workBusy,
 }: {
   order: Order
@@ -2721,6 +2729,7 @@ function OrderRow({
   expanded: boolean
   onToggle: () => void
   onWork?: () => void
+  onReject?: () => void
   workBusy: boolean
 }) {
   const t = useT()
@@ -2929,10 +2938,11 @@ function OrderRow({
                 Note: {order.notes}
               </p>
             )}
-            {onWork && <div className="flex items-center justify-end border-t border-border/50">
+            {onWork && <div className="flex flex-wrap items-center justify-end border-t border-border/50">
+              {onReject && <Button type="button" variant="ghost" size="sm" className="min-h-11 px-2 text-xs [@media(pointer:fine)]:min-h-8" disabled={workBusy} onClick={onReject}>Reject</Button>}
               <Button type="button" variant="ghost" size="sm" className="min-h-11 max-w-full px-1 py-0 hover:bg-transparent [@media(pointer:fine)]:min-h-8" disabled={workBusy} onClick={onWork}>
                 <span className="rounded-md border border-primary/25 bg-primary/8 px-2 py-0.5 text-xs font-semibold text-orange-800 dark:text-orange-200">
-                  {order.status === 'PENDING_ACTIVATION' ? 'Review order' : t(actionForStatus(order.status)?.label ?? 'orders.title')}
+                  {order.status === 'PENDING_ACTIVATION' ? 'Accept' : t(actionForStatus(order.status)?.label ?? 'orders.title')}
                 </span>
               </Button>
             </div>}

@@ -496,6 +496,7 @@ export function BillDialog({
   const [loadedRevision, setLoadedRevision] = useState<typeof refreshKey>()
   const bill = !ordersViewSessionId || refreshKey === loadedRevision ? loadedBill : null
   const [loading, setLoading] = useState(false)
+  const [retry, setRetry] = useState(0)
   const [refundDocument, setRefundDocument] = useState<{
     refundNumber: string; invoiceNumber: string; returnedAt: string; method: string; amount: number; tax: number;
     restaurant: BillData['restaurant'] | null; taxBreakup?: BillData['taxBreakup']
@@ -540,12 +541,10 @@ export function BillDialog({
         }
         return
       }
-      // The table's check first: a sitting can be several orders, and a diner
-      // who asked for the bill wants the whole sitting, not the last thing
-      // they ordered. A table with no check yet — or an older deployment —
-      // falls through to the single-order bill below.
+      // A diner must see the whole check or an error, never a partial bill.
       if (sessionToken) {
-        const checkRes = await edgeFetch('/api/bill/check?format=document', { headers, signal })
+        setBill(null)
+        const checkRes = await edgeFetch('/api/bill/check?format=document', { headers, signal, cache: 'no-store' })
         if (checkRes.ok) {
           const doc = await checkRes.json()
           if (signal.aborted) return
@@ -555,6 +554,8 @@ export function BillDialog({
             return
           }
         }
+        if (!signal.aborted) toast.error('Could not load the complete bill. Please try again.')
+        return
       }
       const res = await edgeFetch(`/api/bill/${id}`, { headers, signal })
       const data = await res.json()
@@ -576,7 +577,7 @@ export function BillDialog({
     void loadBill(orderId ?? '', controller.signal)
     return () => controller.abort()
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, orderId, sessionToken, refreshKey, checkId, variant, ordersViewSessionId])
+  }, [open, orderId, sessionToken, refreshKey, checkId, variant, ordersViewSessionId, retry])
 
   // Printing means printing: the caller asked for the paper, not for the
   // preview. One shot per open — a second effect pass would print twice.
@@ -678,6 +679,10 @@ export function BillDialog({
           </div>
         )}
 
+        {sessionToken && !loading && !bill && <div className="p-4 text-sm" role="status">
+          <p>Could not load the complete bill.</p>
+          <Button variant="outline" size="sm" className="mt-2" onClick={() => setRetry(n => n + 1)}>Try again</Button>
+        </div>}
         {bill?.refund?.status === 'CONFIRMED' && <p className="mx-4 text-xs text-amber-800">Refunded separately · {bill.refund.refundNumber}</p>}
         {bill && (
           <div className="px-5 py-4">
