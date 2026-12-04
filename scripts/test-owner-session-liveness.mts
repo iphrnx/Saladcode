@@ -7,6 +7,7 @@ import { build } from 'esbuild'
 // fixtures; the separate SQL rehearsal verifies the liveness RPC itself.
 const user = randomUUID(), session = randomUUID(), tenant = randomUUID(), other = randomUUID()
 let verified = true, status: 'active' | 'revoked' | 'unavailable' = 'active', checks = 0
+let tenantActive = true
 const token = (sessionId: string | undefined = session) => `fixture.${Buffer.from(JSON.stringify({ sub: user, session_id: sessionId })).toString('base64url')}.fixture`
 const app = await build({ entryPoints: ['supabase/functions/_shared/auth.ts'], bundle: true, write: false, format: 'iife', globalName: 'underTest', plugins: [{
   name: 'isolated-auth', setup(b) {
@@ -23,7 +24,7 @@ const guard = runInNewContext(`${app.outputFiles[0].text}\nunderTest.guard`, {
         assert.equal(table, 'profiles')
         return { select: () => ({ eq: (_key: string, id: string) => {
           assert.equal(id, user)
-          return { maybeSingle: async () => ({ data: { id: user, tenant_id: tenant, active: true, role: 'Owner', role_id: null } }) }
+          return { maybeSingle: async () => ({ data: { id: user, tenant_id: tenant, active: true, tenant: { active: tenantActive }, role: 'Owner', role_id: null } }) }
         } }) }
       },
       rpc: async (name: string, input: {p_user: string, p_session: string}) => {
@@ -40,6 +41,9 @@ const req = (jwt = token(), tenantId = tenant) => new Request('http://127.0.0.1/
 })
 assert.equal((await guard(req(), { permission: 'orders.view' })).ok, true)
 assert.equal((await guard(req(token(), other), { permission: 'orders.view' })).response.status, 403)
+tenantActive = false
+assert.equal((await guard(req(), { permission: 'orders.view' })).response.status, 401)
+tenantActive = true
 status = 'revoked'
 assert.equal((await guard(req(), { permission: 'orders.view' })).response.status, 401)
 status = 'unavailable'
