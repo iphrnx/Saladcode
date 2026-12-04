@@ -303,22 +303,6 @@ async function activateTableSession(params: { qrToken: string; deviceFp?: string
   return { ok: true as const, data: shape(row) };
 }
 
-/** Mirrors endTableSession() from src/lib/table-session.ts. */
-async function endTableSession(params: { tenantId: string; sessionId?: string; tableId?: string }) {
-  const { tenantId, sessionId, tableId } = params;
-  let query = admin()
-    .from("table_sessions")
-    .update({ status: "ENDED", ended_at: new Date().toISOString() })
-    .eq("tenant_id", tenantId)
-    .eq("status", "ACTIVE");
-  if (sessionId) query = query.eq("id", sessionId);
-  if (tableId) query = query.eq("table_id", tableId);
-
-  const { data, error } = await query.select("id");
-  if (error) return { ok: false as const, error: error.message, status: 500 };
-  return { ok: true as const, ended: data?.length ?? 0 };
-}
-
 /**
  * Tell the floor and the diner that a session has ended.
  *
@@ -865,46 +849,22 @@ async function endSession(req: Request): Promise<Response> {
     return json(req, { error: "sessionId is required." }, 400);
   }
 
-  const { data: sessionRow, error: sessionErr } = await admin()
-    .from("table_sessions")
-    .select("id, tenant_id, table_id, status, token")
-    .eq("id", sessionId)
-    .eq("tenant_id", tenantId)
-    .maybeSingle();
-
-  if (sessionErr) return json(req, { error: sessionErr.message }, 500);
-  if (!sessionRow) {
-    return json(req, { error: "Session not found." }, 404);
-  }
-  if (tableId && sessionRow.table_id !== tableId) {
+  const force = b.force === true;
+  const { data: result, error } = await admin().rpc("end_sitting_manually", {
+    p_tenant: tenantId, p_session: sessionId, p_table: tableId ?? null,
+    p_actor: g.session.kind === "owner" ? g.session.subjectId : null, p_force: force,
+  });
+  if (error?.code === "55P03") return json(req, { error: "The sitting is being updated. Try again.", code: "order_busy" }, 409);
+  if (error || !result) return json(req, { error: "Could not close the sitting." }, 500);
+  if (result.code === "not_found") return json(req, { error: "Session not found." }, 404);
+  if (result.code === "wrong_table") {
     return json(req, { error: "Session does not belong to the specified table." }, 400);
   }
 
-  const effectiveTableId: string | undefined = sessionRow.table_id ?? tableId ?? undefined;
-  const endedTokens: string[] =
-    sessionRow.status === "ACTIVE" && sessionRow.token ? [String(sessionRow.token)] : [];
-
-  // ── Safe closure ────────────────────────────────────────────────────────
-  // Closing a sitting with food still on the pass, or with money still owed,
-  // loses track of both: the card disappears, and the order that was never
-  // paid for is now only findable in the orders list. So the closure is
-  // refused, with what is outstanding, unless the caller explicitly forces it.
-  //
-  // Force exists because a restaurant must be able to close a sitting it has
-  // decided to write off — but it is a second, deliberate click, never the
-  // default.
-  const force = b.force === true;
-  if (!force && sessionRow.status === "ACTIVE") {
-    const { data: outstanding } = await admin()
-      .from("orders")
-      .select("id, order_number, status, payment_status")
-      .eq("tenant_id", tenantId)
-      .eq("table_session_id", sessionId)
-      .not("status", "in", "(COMPLETED,CANCELLED)");
-
-    const list = outstanding ?? [];
+  if (result.code === "outstanding") {
+    const list = result.outstanding;
     if (list.length > 0) {
-      const unpaid = list.filter((o: any) => !["PAID", "REFUNDED"].includes(String(o.payment_status).toUpperCase()));
+      const unpaid = list.filter((o: any) => !["PAID", "REFUNDED"].includes(String(o.paymentStatus).toUpperCase()));
       return json(
         req,
         {
@@ -914,20 +874,15 @@ async function endSession(req: Request): Promise<Response> {
             (unpaid.length ? `, ${unpaid.length} unpaid` : "") +
             `. Settle them first, or close anyway.`,
           code: "outstanding",
-          outstanding: list.map((o: any) => ({
-            id: o.id,
-            orderNumber: o.order_number,
-            status: o.status,
-            paymentStatus: o.payment_status,
-          })),
+          outstanding: list,
         },
         409,
       );
     }
   }
 
-  const result = await endTableSession({ tenantId, tableId: effectiveTableId, sessionId });
-  if (!result.ok) return json(req, { error: result.error }, result.status);
+  if (!result.ended) return json(req, { success: true, ended: 0, settlement: null });
+  const effectiveTableId = result.tableId;
 
   // Closing a sitting — especially over an override — is an audited act: it is
   // the moment a sitting stops existing, and the only record that an unpaid
@@ -943,25 +898,13 @@ async function endSession(req: Request): Promise<Response> {
       : `Session closed (${sessionId})`,
   }).then(() => {}).catch(() => {});
 
-  // The sitting is over — close or flag its bill. A settled check is numbered
-  // and closed; one that still owes money stays OPEN, carrying what is due.
-  // Never marked paid, never deleted.
-  let settlement: any = null;
-  {
-    const { data } = await admin().rpc("settle_check_on_session_end", {
-      p_tenant: tenantId,
-      p_table: effectiveTableId ?? null,
-      p_actor: g.session.kind === "owner" ? g.session.subjectId : null,
-      p_session: sessionId,
-    });
-    settlement = data;
-    if ((data as any)?.action === "finalized") {
-      await publishToStaff(tenantId, "CHECK_UPDATED", { tableId: effectiveTableId ?? null, sessionId, reason: "FINALISED" });
-    }
+  const settlement = result.settlement;
+  if (settlement?.action === "finalized") {
+    await publishToStaff(tenantId, "CHECK_UPDATED", { tableId: effectiveTableId ?? null, sessionId, reason: "FINALISED" });
   }
 
   await publishSessionEnded(tenantId, { tableId: effectiveTableId, sessionId, status: "ENDED" }, null);
-  for (const token of endedTokens) publishToDiner(token, "SESSION_ENDED", { tableId: effectiveTableId, status: "ENDED" });
+  if (result.token) publishToDiner(result.token, "SESSION_ENDED", { tableId: effectiveTableId, status: "ENDED" });
 
   return json(req, { success: true, ended: result.ended, settlement });
 }

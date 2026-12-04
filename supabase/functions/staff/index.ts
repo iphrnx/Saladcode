@@ -140,7 +140,7 @@ type AuthResult =
 async function authenticateStaff(tenantId: string, employeeId: string, pin: string, req: Request): Promise<AuthResult> {
   const db = admin();
 
-  let query = db.from("staff").select("*, role:roles(*)").eq("tenant_id", tenantId);
+  let query = db.from("staff").select("*, tenant:tenants!inner(active), role:roles(*)").eq("tenant_id", tenantId);
   const trimmed = employeeId.trim();
   if (UUID_RE.test(trimmed)) {
     query = query.or(`employee_id.eq.${trimmed},id.eq.${trimmed}`);
@@ -149,7 +149,7 @@ async function authenticateStaff(tenantId: string, employeeId: string, pin: stri
   }
   const { data: staff } = await query.maybeSingle();
 
-  if (!staff) {
+  if (!staff || staff.tenant?.active !== true) {
     return { ok: false, error: "Employee not found. Please select your name from the list." };
   }
   if (!staff.active) {
@@ -375,7 +375,7 @@ async function loginGet(req: Request): Promise<Response> {
   // so published one restaurant's name and full staff roster to any anonymous
   // caller. The tenant must be explicit (?tenant=<slug|id>) or come from a
   // signed-in session; the staff-login page is reached via a ?tenant= link.
-  if (!tenant) return json(req, { error: "Restaurant not found" }, 404);
+  if (tenant?.active !== true) return json(req, { error: "Restaurant not found" }, 404);
 
   // Deliberately not the whole tenants table. This endpoint is public, so a
   // list of every restaurant on the platform is a directory anyone can harvest

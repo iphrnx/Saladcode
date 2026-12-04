@@ -385,111 +385,36 @@ async function handleEvent(event: any, eventType: string, eventId: string, attem
         })
         : { kind: "apply" as const };
 
-      if (linkDecision.kind !== "apply") {
-        // The money is real, so the ledger records it — the books always
-        // describe reality — but the tenant does not move, no receipt or
-        // invoice goes out, and the duplicate mandate is stopped.
-        if (payment?.id) {
-          await recordRecurringPayment(db, {
-                tenant_id: tenantId,
-                amount: Number(payment.amount ?? 0) / 100,
-                currency: payment.currency ?? "INR",
-                status: "succeeded",
-                payment_method: payment.method ?? "razorpay",
-                transaction_id: String(payment.id),
-                plan_id: planId,
-                billing_period: planInterval ?? "monthly",
-                payment_mode: "autopay",
-                mandate_id: razorpaySubscriptionId,
-                renewal_status: "not_applicable",
-                razorpay_payment_id: String(payment.id),
-                razorpay_order_id: payment.order_id ?? null,
-                razorpay_invoice_id: payment.invoice_id ?? null,
-                razorpay_subscription_id: razorpaySubscriptionId,
-                webhook_event_id: eventId,
-                failure_reason: null,
-                created_at: now,
-                updated_at: now,
-          });
-        }
-        await rejectIncomingCharge(db, {
-          tenantId,
-          incomingId: razorpaySubscriptionId as string,
-          linkedId,
-          decision: linkDecision.kind,
-          eventId,
-          planId,
-          oldPlan: tenant.plan,
-          paymentId: payment?.id ?? null,
-          amount: payment?.amount ? Number(payment.amount) / 100 : null,
-        });
-        return { summary: `charge not linked: ${linkDecision.kind}`, tenantId };
+      if (!payment?.id || !razorpaySubscriptionId) throw new Error("Missing recurring capture identity");
+      const { data: settled, error: settleError } = await db.rpc("finalize_recurring_subscription_payment", {
+        p_tenant: tenantId, p_mandate: razorpaySubscriptionId, p_expected_link: linkedId, p_plan: planId,
+        p_start: periodStart, p_end: periodEnd, p_allow_apply: linkDecision.kind === "apply",
+        p_event_id: eventId, p_attempt: attempt,
+        p_payment: { id: String(payment.id), order_id: payment.order_id, amount_minor: payment.amount,
+          currency: payment.currency, status: payment.status, method: payment.method, invoice_id: payment.invoice_id,
+          billing_interval: planInterval ?? "monthly",
+          mandate_end: subscription?.end_at ? new Date(subscription.end_at * 1000).toISOString() : null },
+      });
+      if (settleError || !["applied", "recorded", "already"].includes(settled?.outcome)) {
+        throw new Error("Recurring finalization failed: " + (settleError?.message ?? settled?.outcome));
       }
-
-      // A late charge still records money below, even if it cannot move entitlements.
-      const applied = await applyState();
-
-      // Same one-mandate sweep as activation: a charge that re-links the
-      // tenant retires whatever mandate the tenant pointed at before.
+      if (linkDecision.kind !== "apply") {
+        await rejectIncomingCharge(db, {
+          tenantId, incomingId: razorpaySubscriptionId, linkedId, decision: linkDecision.kind, eventId,
+          planId, oldPlan: tenant.plan, paymentId: payment.id, amount: Number(payment.amount) / 100,
+        });
+        return { summary: "charge not linked: " + linkDecision.kind, tenantId };
+      }
+      const applied = settled.outcome === "applied";
       try {
         if (applied) await cancelSupersededLink(db, {
-          tenantId,
-          previousSubscriptionId: linkedId,
-          newSubscriptionId: razorpaySubscriptionId,
-          source: "webhook:charged",
-          oldPlan: tenant.plan,
-          newPlan: planId,
+          tenantId, previousSubscriptionId: linkedId, newSubscriptionId: razorpaySubscriptionId,
+          source: "webhook:charged", oldPlan: tenant.plan, newPlan: planId,
         });
       } catch (e) {
         console.error("webhook: mandate switch check failed", (e as Error)?.message);
       }
-
-      // The checkout row this charge settles. A subscription bought to
-      // start at the end of an already-paid period never passes through
-      // `verify` — its authorisation carried no payment — so this is the
-      // only moment the row becomes "paid". Without it, the record would
-      // say "pending" for a subscription that has collected money, and the
-      // paid-evidence check for plan changes would not find it.
-      if (razorpaySubscriptionId) {
-        await db
-          .from("subscription_checkouts")
-          .update({
-            status: "paid",
-            ...(payment?.id ? { razorpay_payment_id: String(payment.id) } : {}),
-            updated_at: now,
-          })
-          .eq("razorpay_subscription_id", razorpaySubscriptionId)
-          .eq("tenant_id", tenantId)
-          .eq("status", "pending").throwOnError();
-      }
-
       if (payment?.id) {
-        await recordRecurringPayment(db, {
-              tenant_id: tenantId,
-              amount: Number(payment.amount ?? 0) / 100,
-              currency: payment.currency ?? "INR",
-              // "succeeded" is the status the Super Admin dashboard counts.
-              status: "succeeded",
-              payment_method: payment.method ?? "razorpay",
-              transaction_id: String(payment.id),
-              plan_id: planId,
-              // The interval this charge was for. Hard-coded to "monthly"
-              // here, every annual renewal was filed as a month's payment.
-              billing_period: planInterval ?? "monthly",
-              payment_mode: "autopay",
-              mandate_id: razorpaySubscriptionId,
-              mandate_expires_at: subscription?.end_at
-                ? new Date(subscription.end_at * 1000).toISOString()
-                : null,
-              renewal_status: "succeeded",
-              razorpay_payment_id: String(payment.id),
-              razorpay_order_id: payment.order_id ?? null,
-              razorpay_invoice_id: payment.invoice_id ?? null,
-              razorpay_subscription_id: razorpaySubscriptionId,
-              webhook_event_id: eventId,
-              created_at: now,
-              updated_at: now,
-        });
 
         // Receipt for the charge that just landed. Keyed on the payment, so a
         // webhook Razorpay delivers twice produces one receipt.
@@ -520,16 +445,13 @@ async function handleEvent(event: any, eventType: string, eventId: string, attem
           const { data: ledgerRow } = await db
             .from("subscription_payments")
             .select(
-              "id, amount, currency, status, payment_method, plan_id, billing_period, created_at, razorpay_payment_id, razorpay_order_id",
+              "id, amount, currency, status, payment_method, plan_id, billing_period, billing_period_start, billing_period_end, created_at, razorpay_payment_id, razorpay_order_id",
             )
             .eq("razorpay_payment_id", String(payment.id))
             .eq("tenant_id", tenantId)
             .maybeSingle();
           if (ledgerRow) {
-            const invoice = await issueInvoiceDocument(db, tenantId, ledgerRow, {
-              periodStart: periodStart ? new Date(periodStart) : undefined,
-              periodEnd: periodEnd ? new Date(periodEnd) : undefined,
-            });
+            const invoice = await issueInvoiceDocument(db, tenantId, ledgerRow);
             // The invoice exists now, so the email can name it. Keyed on the
             // invoice number: a re-delivered charge cannot send it twice.
             const invoiceNumber = (invoice as any)?.invoice_number ?? (invoice as any)?.invoiceNumber ?? null;
@@ -774,14 +696,11 @@ async function handleEvent(event: any, eventType: string, eventId: string, attem
       try {
         const { data: ledgerRow } = await db
           .from("subscription_payments")
-          .select("id, amount, currency, status, payment_method, plan_id, billing_period, created_at, razorpay_payment_id, razorpay_order_id")
+          .select("id, amount, currency, status, payment_method, plan_id, billing_period, billing_period_start, billing_period_end, created_at, razorpay_payment_id, razorpay_order_id")
           .eq("razorpay_payment_id", String(livePay.id))
           .maybeSingle();
         if (ledgerRow && recoveredPeriodEnd) {
-          await issueInvoiceDocument(db, tenantId, ledgerRow, {
-            periodStart: periodBase,
-            periodEnd: new Date(recoveredPeriodEnd),
-          });
+          await issueInvoiceDocument(db, tenantId, ledgerRow);
         }
       } catch (e) {
         console.error("webhook: order recovery invoice issuance failed", (e as Error)?.message);

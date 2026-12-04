@@ -129,7 +129,7 @@ async function ownerSession(req: Request): Promise<Session | null> {
         ? admin()
             .from("profiles")
             .select(
-              "id, tenant_id, name, email, role, role_id, active, role_row:roles!profiles_role_id_fkey (name, permissions, is_system)",
+              "id, tenant_id, name, email, role, role_id, active, tenant:tenants!inner(active), role_row:roles!profiles_role_id_fkey (name, permissions, is_system)",
             )
             .eq("id", sub)
             .maybeSingle()
@@ -140,7 +140,7 @@ async function ownerSession(req: Request): Promise<Session | null> {
     if (error || !authData?.user) return null;
     const profile = (profileResult.data ?? null) as Record<string, any> | null;
 
-    if (!profile?.tenant_id || profile.id !== authData.user.id || profile.active === false) return null;
+    if (!profile?.tenant_id || profile.id !== authData.user.id || profile.active === false || profile.tenant?.active !== true) return null;
     const sessionId = await liveAuthSession(jwt, authData.user.id);
     if (!sessionId) return null;
 
@@ -188,11 +188,11 @@ export async function staffSession(req: Request): Promise<Session | null> {
   const db = admin();
   const { data: session } = await db
     .from("staff_sessions")
-    .select("*, staff:staff_id(*, role:roles(*))")
+    .select("*, tenant:tenants!inner(active), staff:staff_id(*, role:roles(*))")
     .eq("token", token)
     .maybeSingle();
 
-  if (!session) return null;
+  if (!session || session.tenant?.active !== true) return null;
 
   const twelveHoursAgo = Date.now() - 12 * 60 * 60 * 1000;
   if (new Date(session.created_at).getTime() < twelveHoursAgo) {
@@ -201,7 +201,7 @@ export async function staffSession(req: Request): Promise<Session | null> {
   }
 
   const staff = (session as Record<string, any>).staff;
-  if (!staff?.active) return null;
+  if (!staff?.active || staff.tenant_id !== session.tenant_id) return null;
 
   await db
     .from("staff_sessions")
@@ -277,10 +277,10 @@ export async function tableSession(token: string): Promise<{
   if (!token) return null;
   const { data } = await admin()
     .from("table_sessions")
-    .select("id, tenant_id, table_id, status")
+    .select("id, tenant_id, table_id, status, tenant:tenants!inner(active)")
     .eq("token", token)
     .maybeSingle();
-  if (!data) return null;
+  if (!data || data.tenant?.active !== true) return null;
   return {
     id: data.id,
     tenantId: data.tenant_id,

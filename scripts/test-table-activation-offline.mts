@@ -59,10 +59,15 @@ console.log("\n── a held order is not kitchen work ──");
   check("…leaves the order Pending, not Preparing",
     /already: false, status: order\?\.status \?\? "PENDING"/.test(orders));
   check("…needs the floor key", /acceptHeldOrder[\s\S]{0,160}table-sessions\.manage/.test(orders));
+  const restaurantTransitions = read("supabase/migrations/20261203090433_launch_restaurant_transitions.sql");
+  const reject = orders.match(/async function rejectHeldOrder[\s\S]*?(?=\nasync function |$)/)?.[0] ?? "";
+  const rejectionTx = restaurantTransitions.match(/create function public\.reject_held_order[\s\S]*?end \$\$;/)?.[0] ?? "";
   check("and a dedicated reject, scoped to one order",
-    /async function rejectHeldOrder/.test(orders) && /ORDER_REJECTED/.test(orders));
+    /db\.rpc\("reject_held_order",\s*\{\s*p_tenant: g\.session\.tenantId, p_order: id/.test(reject) &&
+    /where id = p_order and tenant_id = p_tenant for update/.test(rejectionTx));
   check("rejecting only touches a held order",
-    /current\.status !== "PENDING_ACTIVATION"[\s\S]{0,300}already_accepted/.test(orders));
+    /v_order\.status <> 'PENDING_ACTIVATION'.*'already_accepted'[\s\S]*?public\.cancel_order_and_close_sitting\(p_tenant,p_order/.test(rejectionTx) &&
+    /result\.code === "already_accepted"[\s\S]{0,200}409/.test(reject));
 
   const bill = read("supabase/functions/bill/index.ts");
   check("a held order is never a bill", /status === "PENDING_ACTIVATION"/.test(bill) && /409/.test(bill));
