@@ -8,7 +8,8 @@ import { SessionDetailsDialog, SessionCancelDialog, SessionRefundDialog } from '
 import { cn } from '@/lib/utils'
 import { useT } from '@/lib/i18n'
 import { canCollectEndedCheck, completedOrderForSettlementRetry, sittingBillAmounts } from '@/lib/sitting-bill'
-import { serviceIsComplete } from '@/lib/order-service'
+import { serviceIsComplete, sessionServiceLabel } from '@/lib/order-service'
+import { Toaster } from '@/components/ui/sonner'
 import { SessionPaymentDialog } from '@/components/shared/session-payment-dialog'
 import { SessionOrdersDrawer } from '@/components/shared/session-orders-drawer'
 import { OrderDetailDrawer } from '@/components/shared/order-detail-drawer'
@@ -526,7 +527,7 @@ export function OrdersView() {
 
     for (const s of out) if (s.orderType === 'DINE_IN' && s.sessionId) {
       const n = tableSessions[s.sessionId]?.dinerNumber
-      s.sessionLabel = n ? `Diner ${n}` : 'Diner'
+      s.sessionLabel = n ? `Diner ${n}` : null
     }
 
     return out
@@ -969,7 +970,8 @@ export function OrdersView() {
       } else toast.success(
         kotNumber
           ? `Order #${order.orderNumber} (KOT ${kotNumber}) → ${capitalize(status.toLowerCase())}`
-          : `Order #${order.orderNumber} → ${capitalize(status.toLowerCase())}`
+          : `Order #${order.orderNumber} → ${capitalize(status.toLowerCase())}`,
+        { toasterId: 'orders-status', id: 'orders-status-success', duration: 2200 },
       )
       return true
     } catch (e) {
@@ -1012,6 +1014,9 @@ export function OrdersView() {
       data-orders-scroll
       className="h-full overflow-y-auto scrollbar-thin pb-4 md:pb-6"
     >
+      <Toaster id="orders-status" position="top-left" visibleToasts={1} containerAriaLabel="Order status updates"
+        className="!static !w-auto !transform-none mx-[max(1rem,env(safe-area-inset-left),env(safe-area-inset-right))]"
+        toastOptions={{ className: '!relative !w-fit !max-w-full !translate-y-0 !px-3 !py-1.5 my-2' }} />
       {/* Header. It scrolls with everything else now, so the shrink-on-scroll
           is gone: it saved no space once the header itself leaves the screen,
           and it moved the cards every time it toggled. */}
@@ -1140,6 +1145,7 @@ export function OrdersView() {
                 currencySymbol={cs}
                 eligibility={paymentEligibility(sitting)}
                 serviceComplete={sittingServiceComplete(sitting)}
+                service={sitting.sessionId ? tableSessions[sitting.sessionId]?.service : undefined}
                 dishImages={dishImages}
                 timeZone={restaurantTimeZone}
                 now={now}
@@ -2302,6 +2308,7 @@ function SittingCard({
   sitting,
   eligibility,
   serviceComplete,
+  service,
   currencySymbol,
   dishImages,
   timeZone = 'Asia/Kolkata',
@@ -2334,6 +2341,7 @@ function SittingCard({
   sitting: Sitting
   eligibility: ReturnType<typeof getSittingPaymentEligibility>
   serviceComplete: boolean
+  service?: import('@/lib/order-service').SessionService
   currencySymbol: string
   dishImages: Record<string, string>
   timeZone?: string
@@ -2376,21 +2384,9 @@ function SittingCard({
   const currentExpansion = reconcileOrderExpansion(expansion, sitting.orders)
   if (currentExpansion !== expansion) setExpansion(currentExpansion)
 
-  const validOrders = sitting.orders.filter((order) => !['CANCELLED', 'REJECTED'].includes(order.status))
-  const toServe = validOrders.filter((order) => ['PENDING', 'PREPARING', 'READY'].includes(order.status))
-  // Serving advances the whole ticket, so its unserved quantity follows the ticket state.
-  const remainingQty = toServe.reduce(
-    (count, order) => count + order.items.filter((item) => item.status !== 'CANCELLED')
-      .reduce((quantity, item) => quantity + item.quantity, 0),
-    0,
-  )
   const billTotal = sitting.total
   const financial = sessionFinancialState({ ...sitting, total: billTotal }, issued)
-  const servingLabel = serviceComplete ? 'Service Complete'
-    : onlyPendingActivation ? 'Awaiting Acceptance'
-    : validOrders.length === 0 ? 'No Items to Serve'
-      : validOrders.every((order) => order.status === 'PREPARING') ? 'All Items Preparing'
-        : toServe.length > 0 && remainingQty > 0 ? `${remainingQty} to Serve` : 'Service Pending'
+  const servingLabel = sessionServiceLabel(service, sitting.orders, serviceComplete)
   const paymentReason = eligibility.reason
   const { orders: shownOrderCount, items: shownItemCount } = sittingCounts(sitting)
   const cardName = sittingTitle(sitting)
@@ -2426,7 +2422,7 @@ function SittingCard({
       data-order-card
       data-session-card={sitting.sessionId ?? undefined}
       className={cn(
-        '@container/session relative w-full min-w-0 self-start gap-2.5 rounded-[20px] border p-3 sm:p-4 transition-colors motion-reduce:transition-none',
+        '@container/session relative w-full min-w-0 self-start gap-1.5 rounded-[20px] border p-2.5 sm:p-3 transition-colors motion-reduce:transition-none',
         'bg-gradient-to-b from-card via-card to-orange-50/55 dark:to-orange-950/20 shadow-[0_2px_10px_-2px_rgba(15,23,42,0.08)] dark:shadow-[0_4px_14px_-4px_rgba(0,0,0,0.45)]',
         'border-primary/35 hover:border-primary/50',
       )}
@@ -2436,7 +2432,7 @@ function SittingCard({
         <div className="flex min-w-0 flex-1 items-center gap-2">
           <span className="grid size-9 shrink-0 place-items-center rounded-xl bg-orange-100/85 text-orange-800 dark:bg-orange-400/15 dark:text-orange-300 @[20rem]/session:size-10">
             {sitting.orderType === 'DINE_IN' && sitting.tableName ? (
-              <Table2 aria-hidden className="size-5 stroke-[2.2]" />
+              <Table2 aria-hidden className="size-[18px] stroke-[2.2]" />
             ) : sitting.orderType === 'DELIVERY' ? (
               <Truck aria-hidden className="size-5 stroke-[2.2]" />
             ) : (
@@ -2444,12 +2440,12 @@ function SittingCard({
             )}
           </span>
           <div className="min-w-0 flex-1">
-            <h3 className="text-[18px] @[20rem]/session:text-[21px] font-extrabold leading-[1.14] tracking-tight text-foreground [overflow-wrap:anywhere]">
+            <h3 className="text-[15px] @[20rem]/session:text-[17px] font-extrabold leading-[1.14] tracking-tight text-foreground [overflow-wrap:anywhere]">
               {cardName}
             </h3>
             <p className="mt-1 text-[11px] font-medium leading-snug text-muted-foreground [overflow-wrap:anywhere]">
               {sitting.orderType === 'DINE_IN' && sitting.tableName
-                ? [sitting.area, sitting.seats ? `${sitting.seats} Seats` : null, ORDER_TYPE_LABEL.DINE_IN].filter(Boolean).join(' • ')
+                ? [sitting.area, sitting.seats ? `${sitting.seats} Seats` : null].filter(Boolean).join(' · ')
                 : ORDER_TYPE_LABEL[sitting.orderType] ?? sitting.orderType}
             </p>
           </div>
@@ -2551,8 +2547,8 @@ function SittingCard({
       </div>
 
       {/* Payment summary and bottom actions */}
-      <div className="grid min-w-0 gap-2.5">
-        <div className="rounded-[14px] border border-orange-900/12 bg-orange-100/45 px-0.5 py-2 dark:border-white/12 dark:bg-orange-300/[0.07]">
+      <div className="grid min-w-0 gap-1.5">
+        <div className="rounded-[14px] border border-orange-900/12 bg-orange-100/45 px-0.5 py-1 dark:border-white/12 dark:bg-orange-300/[0.07]">
           <dl aria-label="Bill totals" className="grid grid-cols-3 items-stretch divide-x divide-orange-900/12 dark:divide-white/12">
             <Figure label="Total" icon={Layers} amount={financial.total} currencySymbol={currencySymbol} struck={financial.badge === 'Cancelled'} />
             <Figure label={financial.label} icon={Wallet} amount={financial.amount} currencySymbol={currencySymbol} tone={financial.badge === 'Due' ? 'due' : undefined} />
@@ -2569,7 +2565,7 @@ function SittingCard({
             {financial.badge === 'Cancelled' ? 'Order Cancelled' : 'Refund Completed'}
           </div>
         ) : financial.badge === 'Due' && <div className={cn(
-          'grid min-w-0 items-stretch gap-1.5',
+          'grid min-w-0 items-center gap-1.5',
           active
             ? '@[16.5rem]/session:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]'
             : 'grid-cols-[minmax(0,1fr)_auto] @[21rem]/session:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)]',
@@ -2577,7 +2573,7 @@ function SittingCard({
           {active ? <div
             data-serve-chip
             className={cn(
-              'flex min-h-11 min-w-0 items-center justify-center gap-1.5 rounded-xl border px-2 py-1.5 text-center text-[11px] font-bold leading-tight [overflow-wrap:anywhere]',
+              'flex min-w-0 items-center justify-center gap-1 rounded-lg border px-1.5 py-1 text-center text-[11px] font-bold leading-tight',
               serviceComplete
                 ? 'border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-400/30 dark:bg-emerald-400/10 dark:text-emerald-200'
                 : 'border-orange-300/80 bg-orange-50 text-orange-900 dark:border-orange-400/35 dark:bg-orange-400/10 dark:text-orange-200',
@@ -2732,7 +2728,7 @@ function OrderRow({
       className={cn(
         'min-w-0 overflow-hidden rounded-[14px] border bg-card transition-colors duration-[250ms] ease-in-out motion-reduce:transition-none',
         order.status === 'CANCELLED' ? 'border-red-300/75 dark:border-red-500/35' : expanded
-          ? 'border-orange-400/60 dark:border-primary/45 shadow-xs'
+          ? 'border-orange-400/40 dark:border-primary/35 shadow-xs'
           : 'border-stone-300/75 dark:border-white/14 hover:border-orange-300/75 dark:hover:border-white/20',
       )}
     >
@@ -2743,7 +2739,7 @@ function OrderRow({
         aria-controls={id}
         aria-label={`Order #${order.orderNumber}, ${statusLabel}`}
         className={cn(
-          'group block min-h-11 w-full border-b px-2.5 py-2 @[20rem]/session:px-3 text-left cursor-pointer transition-colors duration-[250ms] ease-in-out motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary/60',
+          'group block min-h-11 w-full border-b px-2 py-1 @[20rem]/session:px-2.5 text-left cursor-pointer transition-colors duration-[250ms] ease-in-out motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary/60',
           order.status === 'CANCELLED' ? 'border-red-500/15 bg-red-500/6' : expanded
             ? 'border-orange-500/15 bg-orange-500/[0.06] dark:border-white/10 dark:bg-orange-500/[0.08]'
             : 'border-transparent bg-transparent hover:bg-orange-500/[0.03] dark:hover:bg-white/[0.02]',
@@ -2853,7 +2849,7 @@ function OrderRow({
                     >
                       <div className={index > 1 ? 'min-h-0 overflow-hidden' : undefined}>
                         <div className={cn(
-                          'grid min-w-0 grid-cols-[auto_minmax(0,1fr)_auto_auto] items-center gap-1.5 py-1.5',
+                          'grid min-w-0 grid-cols-[auto_minmax(0,1fr)_auto_auto] items-center gap-1.5 py-1',
                           index > 0 && 'border-t border-border/50',
                         )}>
                           <DishThumb src={dishImages[item.menuItemId]} />
@@ -2916,8 +2912,8 @@ function OrderRow({
               </p>
             )}
             {onWork && <div className="flex items-center justify-end border-t border-border/50">
-              <Button type="button" variant="ghost" size="sm" className="min-h-11 max-w-full px-1.5 py-0 hover:bg-transparent md:min-h-9" disabled={workBusy} onClick={onWork}>
-                <span className="rounded-md border border-primary/30 bg-primary/8 px-2.5 py-1 text-xs font-semibold text-orange-800 dark:text-orange-200">
+              <Button type="button" variant="ghost" size="sm" className="min-h-11 max-w-full px-1 py-0 hover:bg-transparent [@media(pointer:fine)]:min-h-8" disabled={workBusy} onClick={onWork}>
+                <span className="rounded-md border border-primary/25 bg-primary/8 px-2 py-0.5 text-xs font-semibold text-orange-800 dark:text-orange-200">
                   {order.status === 'PENDING_ACTIVATION' ? 'Review order' : t(actionForStatus(order.status)?.label ?? 'orders.title')}
                 </span>
               </Button>

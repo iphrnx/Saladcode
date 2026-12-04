@@ -1,6 +1,6 @@
 import type { admin } from './db.ts';
 
-export type WorkspaceService = { orderCount: number; unservedOrders: { id: string; updatedAt: string }[] };
+export type WorkspaceService = { orderCount: number; unservedOrders: { id: string; updatedAt: string; status: string; quantity: number }[] };
 
 /** Unlike a bill, service belongs to a session, including orders not on its current check. */
 export async function readWorkspaceService(db: ReturnType<typeof admin>, tenantId: string, sessionIds: string[]) {
@@ -11,7 +11,7 @@ export async function readWorkspaceService(db: ReturnType<typeof admin>, tenantI
     const batch = sessionIds.slice(i, i + 80);
     let after: string | undefined;
     for (;;) {
-      let query = db.from('orders').select('id,table_session_id,status,updated_at')
+      let query = db.from('orders').select('id,table_session_id,status,updated_at,items:order_items(status,quantity)')
         .eq('tenant_id', tenantId).in('table_session_id', batch).not('status', 'in', '(CANCELLED,REJECTED)')
         .order('id').limit(pageSize);
       if (after) query = query.gt('id', after);
@@ -21,7 +21,8 @@ export async function readWorkspaceService(db: ReturnType<typeof admin>, tenantI
       for (const row of rows) {
         const summary = service[row.table_session_id];
         summary.orderCount++;
-        if (!['SERVED', 'COMPLETED'].includes(row.status)) summary.unservedOrders.push({ id: row.id, updatedAt: row.updated_at });
+        if (!['SERVED', 'COMPLETED'].includes(row.status)) summary.unservedOrders.push({ id: row.id, updatedAt: row.updated_at,
+          status: row.status, quantity: (row.items ?? []).reduce((n, item) => n + (['CANCELLED', 'SERVED', 'COMPLETED'].includes(item.status) ? 0 : item.quantity), 0) });
       }
       if (rows.length < pageSize) break;
       after = rows[rows.length - 1].id;

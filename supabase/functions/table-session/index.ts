@@ -838,7 +838,10 @@ async function active(req: Request): Promise<Response> {
     })
     .filter((c) => c.outstanding > 0.005);
 
-  return json(req, { sessions: groups, pendingBills });
+  const dinerNumbers = await readWorkspaceDinerNumbers(admin(), tenantId,
+    [...new Set<string>([...groups, ...pendingBills].flatMap(row => row.tableId ? [row.tableId] : []))]);
+  for (const group of groups) for (const s of group.sessions) s.dinerNumber = dinerNumbers[s.id] ?? null;
+  return json(req, { sessions: groups, pendingBills: pendingBills.map(b => ({ ...b, dinerNumber: b.sessionId ? dinerNumbers[b.sessionId] ?? null : null })) });
 }
 
 /** POST /table-session/end — end session(s) (orders.manage). */
@@ -1312,3 +1315,4 @@ async function bill(req: Request): Promise<Response> {
     return json(req, { ok: false, error: "Failed to retrieve bill" }, 500);
   }
 }
+import { readWorkspaceDinerNumbers } from '../_shared/workspace-diner-numbers.ts';

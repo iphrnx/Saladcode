@@ -67,9 +67,6 @@ function getSessionIdentifier(
     if (hasGuestName) return `Delivery · ${custName}`
     return sessionNumber ? `Delivery · Diner ${sessionNumber}` : 'Delivery'
   }
-  if (hasGuestName) {
-    return `${tableName} · ${custName}`
-  }
   if (sessionNumber) {
     return `${tableName} · Diner ${sessionNumber}`
   }
@@ -936,9 +933,8 @@ export function DashboardView() {
       const live = (group.sessions || [])
         .filter((s: any) => s.status === 'ACTIVE')
         .sort((a: any, b: any) => new Date(a.createdAt || 0).getTime() - new Date(b.createdAt || 0).getTime())
-      const totalLiveAtTable = live.length
 
-      live.forEach((s: any, idx: number) => {
+      live.forEach((s: any) => {
         seenSessionIds.add(s.id)
         if (s.check?.id) seenCheckIds.add(s.check.id)
 
@@ -1055,7 +1051,7 @@ export function DashboardView() {
           }
         } else {
           displayName = group.table?.name || 'Table'
-          sessionNumber = totalLiveAtTable > 1 && group.tableId ? idx + 1 : null
+          sessionNumber = s.dinerNumber ?? null
         }
 
         const compactIdentifier = getSessionIdentifier(displayName, s.customerName, sessionNumber, derivedOrderType)
@@ -1132,7 +1128,7 @@ export function DashboardView() {
       const itemSummary = getItemSummary(allItems)
       const lastActivityAt = b.openedAt || null
       const elapsed = formatElapsed(lastActivityAt)
-      const compactIdentifier = getSessionIdentifier(displayName, b.customerName, null, derivedOrderType)
+      const compactIdentifier = getSessionIdentifier(displayName, b.customerName, b.dinerNumber, derivedOrderType)
       const statusStage = b.status === 'UNSETTLED' ? 'Bill Requested' : 'Open'
 
       cards.push({
