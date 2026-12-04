@@ -69,25 +69,19 @@ export type SellerIdentity = {
   phone?: string | null;
 };
 
-const MONTH_MS = 30 * 24 * 60 * 60 * 1000;
-
 export function invoiceFactsFromRow(
   row: any,
-  seller: SellerIdentity,
 ): InvoiceFacts {
   return {
     invoiceNumber: row.invoice_number,
     invoiceDate: fmtDate(row.invoice_date),
     status: "PAID",
-    // The snapshot on the row wins — an issued document always shows the
-    // identity it was issued with. The live seller is only the fallback
-    // for rows written before the snapshot existed.
-    sellerName: row.seller_name || seller.name,
+    sellerName: row.seller_name,
     sellerAddressLines: row.seller_address
       ? String(row.seller_address).split("\n").map((l: string) => l.trim()).filter(Boolean)
-      : seller.addressLines,
-    sellerEmail: row.seller_email || seller.email || null,
-    sellerPhone: row.seller_phone || seller.phone || null,
+      : [],
+    sellerEmail: row.seller_email || null,
+    sellerPhone: row.seller_phone || null,
     buyerName: row.buyer_name,
     buyerEmail: row.buyer_email,
     buyerAddressLines: String(row.buyer_address ?? "").split("\n").map((l: string) => l.trim()).filter(Boolean),
@@ -197,7 +191,6 @@ export async function issueInvoiceDocument(
   db: any,
   tenantId: string,
   payment: any,
-  opts: { periodStart?: Date | string; periodEnd?: Date | string } = {},
 ): Promise<any | null> {
   const { data: tenant } = await db
     .from("tenants")
@@ -218,8 +211,11 @@ export async function issueInvoiceDocument(
   // boundary: a string has no toISOString(), and letting that slip
   // through once failed every eager issuance after takeNumber() had
   // already burned the document number.
-  const periodStart = opts.periodStart ? new Date(opts.periodStart) : paidAt;
-  const periodEnd = opts.periodEnd ? new Date(opts.periodEnd) : new Date(paidAt.getTime() + MONTH_MS);
+  const start = payment.billing_period_start;
+  const end = payment.billing_period_end;
+  const periodStart = start ? new Date(start) : new Date(NaN);
+  const periodEnd = end ? new Date(end) : new Date(NaN);
+  if (!Number.isFinite(periodStart.getTime()) || !Number.isFinite(periodEnd.getTime()) || periodStart >= periodEnd) return null;
 
   const number = await takeNumber(db, "INV", fiscalYear);
   if (!number) return null;
@@ -249,9 +245,6 @@ export async function issueInvoiceDocument(
     pdf_path: `${tenantId}/${number}.pdf`,
   };
 
-  const bytes = buildInvoicePdf(invoiceFactsFromRow(insert, seller));
-  await uploadPdf(db, insert.pdf_path, bytes); // failure degrades to re-render at download
-
   const { data: inserted, error } = await db
     .from("billing_invoices")
     .insert(insert)
@@ -269,6 +262,8 @@ export async function issueInvoiceDocument(
     console.error("billing documents: could not issue the invoice", error.message);
     return null;
   }
+  const bytes = buildInvoicePdf(invoiceFactsFromRow(inserted));
+  await uploadPdf(db, inserted.pdf_path, bytes); // failure degrades to re-render at download
   return inserted;
 }
 

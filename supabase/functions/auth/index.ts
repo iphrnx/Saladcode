@@ -210,6 +210,9 @@ async function login(req: Request): Promise<Response> {
       403,
     );
   }
+  if (profile.tenant_id && tenant?.active !== true) {
+    return json(req, { error: "This restaurant is unavailable." }, 403);
+  }
 
   /**
    * The two writes go together, and neither can fail the login.
@@ -437,6 +440,9 @@ async function me(req: Request): Promise<Response> {
     ]);
 
     if (tenantRes.error) return json(req, { error: tenantRes.error.message }, 500);
+    if (profile.tenant_id && tenantRes.data?.active !== true) {
+      return json(req, { authenticated: false }, 401);
+    }
     if (roleRes.error) return json(req, { error: roleRes.error.message }, 500);
     if (settingsRes.error) return json(req, { error: settingsRes.error.message }, 500);
 

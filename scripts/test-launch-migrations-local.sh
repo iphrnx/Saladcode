@@ -76,6 +76,7 @@ sql < scripts/test-local-ordering.sql
 sql < scripts/test-local-lifecycle.sql
 sql < scripts/test-mvp-access-control.sql
 sql < scripts/test-kot-service.sql
+sql < scripts/test-launch-transitions.sql
 if [[ "${TEST_ENDED_CHECK_RETRY:-0}" == 1 ]]; then
   docker run --pull never -d --rm --name "$rest" --network "container:$db" \
     -e PGRST_DB_URI=postgres://postgres:isolated-local-only@127.0.0.1:5432/postgres \
