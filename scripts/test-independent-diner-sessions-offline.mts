@@ -146,7 +146,7 @@ console.log("\n── 6. Frontend UI Session Grouping & Labeling ──");
   check(
     "concurrent diner sessions on the same table receive distinct Diner labels",
     ordersView.includes("tableSessions[s.sessionId]?.dinerNumber") &&
-    ordersView.includes("n ? `Diner ${n}` : 'Diner'") &&
+    ordersView.includes("n ? `Diner ${n}` : null") &&
     !ordersView.includes("s.sessionId.slice(")
   );
   check(
