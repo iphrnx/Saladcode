@@ -143,6 +143,10 @@ const place = async (input: object) => {
   assert.equal(res.status, 201, await res.clone().text()); return res.json()
 }
 const qr = await place({ qrToken: 'qr-metadata-fixture' })
+const scanOnly = randomUUID()
+sql(`insert into public.table_sessions(id,tenant_id,table_id,status) values ('${scanOnly}','${tenant}','${qrTable}','ACTIVE')`)
+const single = await (await bootstrapRoute(new Request(`${rest}/functions/v1/bootstrap`))).json()
+assert.equal(single.tableSessions[qr.tableSessionId].dinerNumber, null)
 sql(`update public.settings set value='false' where tenant_id='${tenant}' and key='auto_accept_orders'`)
 const qrSibling = await place({ qrToken: 'qr-metadata-fixture' })
 const pos = await place({ orderType: 'DINE_IN', tableId: qrTable })
@@ -221,6 +225,30 @@ assert.equal(afterClosure.tableSessions[qr.tableSessionId].dinerNumber, 1)
 assert.equal(afterClosure.tableSessions[qrSibling.tableSessionId].dinerNumber, 2)
 assert.equal(afterClosure.tableSessions[pos.tableSessionId].dinerNumber, 3)
 assert.equal(afterClosure.tableSessions[nextVisit.tableSessionId].dinerNumber, null)
+const concurrent = await Promise.all([place({qrToken:'qr-metadata-fixture'}), place({orderType:'DINE_IN',tableId:qrTable})])
+const numbered = await (await syncQr()).json()
+assert.equal(numbered.tableSessions[nextVisit.tableSessionId].dinerNumber, 1)
+assert.deepEqual(concurrent.map(o => numbered.tableSessions[o.tableSessionId].dinerNumber).sort(), [2, 3])
+assert.equal(numbered.tableSessions[scanOnly]?.dinerNumber ?? null, null)
+sql(`update public.table_sessions set status='ENDED',ended_at=now() where id='${concurrent[0].tableSessionId}'`)
+const fourth = await place({orderType:'DINE_IN',tableId:qrTable})
+const afterPartialClosure = await (await syncQr()).json()
+assert.equal(afterPartialClosure.tableSessions[fourth.tableSessionId].dinerNumber, 4)
+assert.equal(afterPartialClosure.tableSessions[concurrent[1].tableSessionId].dinerNumber,
+  numbered.tableSessions[concurrent[1].tableSessionId].dinerNumber)
+let floorRoute!: typeof route
+const floorBundle = await build({entryPoints:['supabase/functions/table-session/index.ts'],bundle:true,write:false,plugins:[fixturePlugin]})
+runInNewContext(floorBundle.outputFiles[0].text, {
+  URL, Request, Response, Headers, console, crypto, TextEncoder,
+  Deno: { serve: (handler: typeof route) => { floorRoute = handler }, env: { get: () => undefined } }, fixture: ordersFixture,
+})
+const floorResponse = await floorRoute(new Request(`${rest}/functions/v1/table-session/active`))
+assert.ok(floorResponse.ok, await floorResponse.clone().text())
+const floor = (await floorResponse.json()).sessions.find((group: {tableId:string}) => group.tableId === qrTable)
+assert.equal(floor.sessions.find((s: {id:string}) => s.id === fourth.tableSessionId)?.dinerNumber, 4)
+assert.equal(floor.sessions.find((s: {id:string}) => s.id === concurrent[1].tableSessionId)?.dinerNumber,
+  afterPartialClosure.tableSessions[concurrent[1].tableSessionId].dinerNumber)
+console.log('PASS concurrent POS/QR first orders receive unique labels; scan-only and historical sessions do not consume ordinals')
 console.log('PASS ended diner labels after final closure, bootstrap and a new independent visit')
 
 const secondOrder = randomUUID()

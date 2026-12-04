@@ -932,7 +932,10 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
                 if (!p || p.status !== cur.status || p.endedAt !== cur.endedAt || p.tableId !== cur.tableId || p.dinerNumber !== cur.dinerNumber ||
                   p.service?.orderCount !== cur.service?.orderCount ||
                   p.service?.unservedOrders.length !== cur.service?.unservedOrders.length ||
-                  p.service?.unservedOrders.some((o, i) => o.id !== cur.service?.unservedOrders[i]?.id || o.updatedAt !== cur.service?.unservedOrders[i]?.updatedAt)) {
+                  p.service?.unservedOrders.some((o, i) => {
+                    const next = cur.service?.unservedOrders[i]
+                    return o.id !== next?.id || o.updatedAt !== next.updatedAt || o.status !== next.status || o.quantity !== next.quantity
+                  })) {
                   changed = true
                   break
                 }

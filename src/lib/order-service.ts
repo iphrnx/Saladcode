@@ -1,4 +1,4 @@
-export type ServiceBlocker = { id: string; updatedAt: string }
+export type ServiceBlocker = { id: string; updatedAt: string; status?: string; quantity?: number }
 export type SessionService = { orderCount: number; unservedOrders: ServiceBlocker[] }
 type ServiceOrder = { id: string; status: string; updatedAt?: string | null }
 
@@ -15,6 +15,29 @@ export function isNewerOrderVersion(incoming: string | null | undefined, current
 
 const inactive = (status: string) => status === 'CANCELLED' || status === 'REJECTED'
 const served = (status: string) => status === 'SERVED' || status === 'COMPLETED'
+
+/** Display only: never use this summary to authorize collection. */
+export function sessionServiceLabel(summary: SessionService | undefined, orders: readonly (ServiceOrder & { items: readonly { status?: string | null; quantity: number }[] })[], complete: boolean) {
+  if (complete) return 'Service Complete'
+  const blockers = new Map(summary?.unservedOrders.map(row => [row.id, row]))
+  let orderCount = summary?.orderCount ?? orders.filter(o => !inactive(o.status)).length
+  for (const order of orders) {
+    const previous = blockers.get(order.id)
+    if (previous && !isNewerOrderVersion(order.updatedAt, previous.updatedAt) && previous.status) continue
+    if (inactive(order.status) || served(order.status)) {
+      if (blockers.delete(order.id) && inactive(order.status)) orderCount--
+    } else {
+      blockers.set(order.id, { id: order.id, updatedAt: order.updatedAt ?? '', status: order.status,
+        quantity: order.items.reduce((n, item) => n + (inactive(item.status ?? '') || served(item.status ?? '') ? 0 : item.quantity), 0) })
+    }
+  }
+  const remaining = [...blockers.values()]
+  if (remaining.length && remaining.every(o => o.status === 'PENDING_ACTIVATION') && orderCount <= remaining.length) return 'Awaiting Acceptance'
+  if (remaining.length && remaining.every(o => o.status === 'PREPARING')) return 'Preparing'
+  if (remaining.length && remaining.every(o => o.status === 'READY')) return 'Ready to Serve'
+  const quantity = remaining.reduce((n, o) => n + (o.status === 'PENDING_ACTIVATION' ? 0 : o.quantity ?? 0), 0)
+  return quantity ? `${quantity} to Serve` : orderCount > 0 || remaining.length ? 'Service Pending' : 'No Items to Serve'
+}
 
 /** A confirmed new order blocks immediately; a newer confirmed terminal row may clear a known blocker. */
 export function serviceIsComplete(summary: SessionService, orders: readonly ServiceOrder[]) {
