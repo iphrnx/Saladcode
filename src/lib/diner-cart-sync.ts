@@ -160,8 +160,6 @@ const DEFINITIVE_SESSION_CODES = new Set([
   'SESSION_ENDED',
   'SESSION_INVALID',
   'SESSION_EXPIRED',
-  'TABLE_UNAVAILABLE',
-  'RESTAURANT_UNAVAILABLE',
 ])
 
 const NON_SESSION_CODES = new Set([
@@ -170,6 +168,8 @@ const NON_SESSION_CODES = new Set([
   'PROMO_REJECTED',
   'PROMO_STALE',
   'LOOKUP_FAILED',
+  'TABLE_UNAVAILABLE',
+  'RESTAURANT_UNAVAILABLE',
 ])
 
 /**
@@ -565,8 +565,6 @@ export function isDefinitiveSessionRejection(errorMessage: string, errorCode?: s
     lower.includes('session ended') ||
     lower.includes('session expired') ||
     lower.includes('invalid session') ||
-    lower.includes('session_invalid_or_ended') ||
-    lower.includes('this table is no longer available') ||
-    lower.includes('this restaurant is currently unavailable')
+    lower.includes('session_invalid_or_ended')
   )
 }

@@ -54,10 +54,11 @@ console.log("\n── a held order is not kitchen work ──");
   const orders = read("supabase/functions/orders/index.ts");
   check("the server has a dedicated order-level accept",
     /async function acceptHeldOrder/.test(orders));
-  check("…which runs the same table-wide RPC as the POS Accept button",
-    /acceptHeldOrder[\s\S]{0,1800}approve_table_activation/.test(orders));
-  check("…leaves the order Pending, not Preparing",
-    /already: false, status: order\?\.status \?\? "PENDING"/.test(orders));
+  check("…which calls the approval transaction with the selected order ID",
+    /async function acceptHeldOrder[\s\S]{0,1800}approve_qr_orders[\s\S]{0,160}p_order: id/.test(orders));
+  check("…only promotes a held order to Pending, not Preparing",
+    /update public\.orders set status='PENDING'[\s\S]{0,250}status='PENDING_ACTIVATION'/.test(
+      read("supabase/migrations/20261204120531_qr_scoped_approval.sql")));
   check("…needs the floor key", /acceptHeldOrder[\s\S]{0,160}table-sessions\.manage/.test(orders));
   const restaurantTransitions = read("supabase/migrations/20261203090433_launch_restaurant_transitions.sql");
   const reject = orders.match(/async function rejectHeldOrder[\s\S]*?(?=\nasync function |$)/)?.[0] ?? "";
@@ -153,8 +154,9 @@ console.log("\n── and the clients say the right thing ──");
   check("the diner reads the activation state", /activationStatus/.test(menu));
   check("a held order shows a waiting state", /pendingActivation/.test(menu));
   check("…that is non-blocking", /data-awaiting-activation/.test(menu) && /role="status"/.test(menu));
-  check("…and clears itself when the table is accepted",
-    /prev === 'PENDING' && next === 'ACTIVE'/.test(menu));
+  check("…and tracks whether any confirmed session order is still held",
+    /onHeldOrdersChange=\{setAwaitingActivation\}/.test(menu) &&
+    /onHeldOrdersChange\?\.\(next\.some\(order => order\.status === 'PENDING_ACTIVATION'\)\)/.test(read("src/components/public/diner-order-tracker.tsx")));
 
   const dash = read("src/components/views/dashboard.tsx");
   check("the POS shows an unaccepted table", /activationStatus === 'PENDING'/.test(dash));

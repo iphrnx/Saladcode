@@ -85,19 +85,20 @@ async function validateTableSession(params: {
   qrToken?: string | null;
 }): Promise<
   | { ok: true; data: SessionShape | { session: null; tenant: SessionShape["tenant"]; table: SessionShape["table"] } }
-  | { ok: false; error: string; status: number }
+  | { ok: false; error: string; status: number; code?: string }
 > {
   const { tenantId, tableId, sessionToken, qrToken } = params;
 
   if (sessionToken) {
-    const { data: row } = await admin()
+    const { data: row, error } = await admin()
       .from("table_sessions")
       .select("*, tenant:tenants(*), table:tables(*)")
       .eq("token", sessionToken)
       .maybeSingle();
 
+    if (error) return { ok: false, error: "Could not verify your session. Please retry.", status: 503 };
     if (!row) {
-      return { ok: false, error: "Invalid session. Please scan the table QR code.", status: 401 };
+      return { ok: false, error: "Invalid session. Please scan the table QR code.", status: 401, code: "SESSION_INVALID" };
     }
     if (tenantId && row.tenant_id !== tenantId) {
       return {
@@ -118,6 +119,7 @@ async function validateTableSession(params: {
         ok: false,
         error: "Session ended. Please scan the table QR code again to continue.",
         status: 403,
+        code: "SESSION_ENDED",
       };
     }
 
@@ -125,16 +127,16 @@ async function validateTableSession(params: {
     const lastSeen = new Date(row.last_seen_at ?? row.created_at).getTime();
 
     if (now - lastSeen > 30 * 60_000) {
-      const { data: abandoned } = await admin().rpc("session_is_abandoned", { p_session_id: row.id });
+      const { data: abandoned, error: expiryError } = await admin().rpc("expire_qr_sitting", {
+        p_session: row.id, p_after: "30 minutes", p_held: false,
+      });
+      if (expiryError) return { ok: false, error: "Could not verify your session. Please retry.", status: 503 };
       if (abandoned === true) {
-        await admin()
-          .from("table_sessions")
-          .update({ status: "ENDED", ended_at: new Date().toISOString() })
-          .eq("id", row.id);
         return {
           ok: false,
           error: "This table session has expired. Please scan the table QR code again to continue.",
           status: 403,
+          code: "SESSION_EXPIRED",
         };
       }
     }
@@ -143,7 +145,8 @@ async function validateTableSession(params: {
       await admin()
         .from("table_sessions")
         .update({ last_seen_at: new Date().toISOString() })
-        .eq("id", row.id);
+        .eq("id", row.id)
+        .eq("status", "ACTIVE");
     }
 
     const data = shape(row);
@@ -158,13 +161,14 @@ async function validateTableSession(params: {
   }
 
   if (qrToken) {
-    const { data: tableRow } = await admin()
+    const { data: tableRow, error } = await admin()
       .from("tables")
       .select("id, name, seats, area, active, tenant:tenants(*)")
       .eq("qr_token", qrToken)
       .eq("active", true)
       .maybeSingle();
 
+    if (error) return { ok: false, error: "Could not verify the table. Please retry.", status: 503 };
     if (!tableRow) {
       return {
         ok: false,
@@ -548,6 +552,7 @@ async function validate(req: Request): Promise<Response> {
       {
         error: result.error,
         sessionStatus: "INVALID",
+        code: result.code,
         hasOrder: Boolean(order),
         orderId: order?.id ?? null,
         orderNumber: order?.order_number ?? null,
@@ -976,10 +981,10 @@ async function approveActivation(req: Request): Promise<Response> {
     .select("*, items:order_items(*), table:tables(*), servedBy:profiles(id,name)")
     .eq("tenant_id", g.session.tenantId)
     .eq("table_session_id", sessionId)
-    .eq("status", "PENDING");
+    .in("id", (data as any)?.orderIds ?? []);
 
   for (const order of orders ?? []) {
-    await publishToStaff(g.session.tenantId, "ORDER_CREATED", { order: orderEvent(order) });
+    await publishToStaff(g.session.tenantId, "ORDER_UPDATED", { order: orderEvent(order) });
   }
 
   const { data: session } = await admin()
@@ -992,6 +997,7 @@ async function approveActivation(req: Request): Promise<Response> {
   if (session?.token) {
     publishToDiner(session.token, "TABLE_ACTIVATED", { sessionId, released });
   }
+  await publishToStaff(g.session.tenantId, "SESSION_UPDATED", { sessionId });
 
   return json(req, { ok: true, released, already: Boolean((data as any)?.already) });
 }

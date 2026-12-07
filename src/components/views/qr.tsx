@@ -70,25 +70,6 @@ function statusMeta(status?: string) {
   return TABLE_STATUS_META[norm] || { label: status, color: '#9aa3b2' }
 }
 
-function resolveQrUrl(qrUrl: string, qrToken: string): string {
-  const configured = (process.env.NEXT_PUBLIC_APP_URL ?? '').trim().replace(/\/+$/, '')
-  if (configured && qrToken) {
-    return `${configured}/?view=public-menu&table=${encodeURIComponent(qrToken)}`
-  }
-  if (qrUrl.startsWith('http')) {
-    try {
-      if (!new URL(qrUrl).hostname.endsWith('.supabase.co')) return qrUrl
-    } catch {
-      return qrUrl
-    }
-  }
-  const origin = typeof window !== 'undefined' ? window.location.origin : ''
-  if (origin && qrToken) {
-    return `${origin}/?view=public-menu&table=${encodeURIComponent(qrToken)}`
-  }
-  return qrUrl.startsWith('http') ? qrUrl : `${origin}${qrUrl}`
-}
-
 export function QrView() {
   const { data, refresh } = useApp()
   const { denied, handleLoad, handleAction } = useAccessDenied()
@@ -132,7 +113,8 @@ export function QrView() {
       const json = await res.json()
       const normalized = (Array.isArray(json) ? json : []).map((it: QrTableItem) => ({
         ...it,
-        qrUrl: resolveQrUrl(it.qrUrl, it.qrToken),
+        // Use exactly the URL encoded in the server-rendered PNG.
+        qrUrl: it.qrUrl,
       }))
       // The API sorts by name, which puts "Table 10" before "Table 2".
       setItems(sortTables(normalized))

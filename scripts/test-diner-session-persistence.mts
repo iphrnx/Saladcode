@@ -114,7 +114,7 @@ assert(
 
 // 10. Re-opening history or re-scanning after payment clears stale session and loads fresh menu
 assert(
-  publicMenuSrc.includes('removeStoredDinerSession(mapped.restaurantId, mapped.tableId)') &&
+  publicMenuSrc.includes('removeStoredDinerSession(mapped.restaurantId, mapped.tableId, stored.sessionToken)') &&
   publicMenuSrc.includes('edgeFetch(`/api/table-session/validate?table='),
   'Re-opening invalid/ended token triggers automatic cleanup and re-fetches clean browsing menu',
 );

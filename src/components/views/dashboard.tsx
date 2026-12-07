@@ -1071,7 +1071,7 @@ export function DashboardView() {
           outstanding: +outstanding.toFixed(2),
           statusTone,
           statusStage,
-          statusLabel: statusStage,
+          statusLabel: sessionOrders.some((o: any) => o.status === 'PENDING_ACTIVATION') && statusStage === 'New KOT' ? 'Awaiting Acceptance' : statusStage,
           itemSummary,
           items: allItems,
           lastActivityAt,
@@ -1615,7 +1615,7 @@ export function DashboardView() {
       const stillOwed = body?.settlement?.action === 'unsettled';
       toast.success(`Session ended${tableName ? ` for ${tableName}` : ''}`, {
         description: stillOwed
-          ? `${tenant?.currencySymbol ?? '₹'}${Number(body?.settlement?.outstanding ?? 0).toLocaleString('en-IN')} is still due — the bill is waiting in "Awaiting payment".`
+          ? `${tenant?.currencySymbol ?? '₹'}${Number(body?.settlement?.due ?? 0).toLocaleString('en-IN')} is still due — the bill is waiting in "Awaiting payment".`
           : 'The diner must scan the QR code again to order.',
       })
       await loadSessions()

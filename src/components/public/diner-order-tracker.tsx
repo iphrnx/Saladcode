@@ -68,11 +68,13 @@ function StatusIcon({ status, className }: { status: string; className?: string 
 export function DinerOrderTracker({
   sessionToken,
   refreshKey,
+  onHeldOrdersChange,
   currencySymbol = '₹',
 }: {
   sessionToken: string | null
   /** Bumped by the menu when a realtime order event arrives. */
   refreshKey?: number
+  onHeldOrdersChange?: (held: boolean) => void
   currencySymbol?: string
 }) {
   const [orders, setOrders] = useState<TrackedOrder[]>([])
@@ -129,6 +131,7 @@ export function DinerOrderTracker({
       }
 
       setOrders(next)
+      onHeldOrdersChange?.(next.some(order => order.status === 'PENDING_ACTIVATION'))
 
       if (changed) {
         const copy = STATUS_ANNOUNCE[changed.status]
@@ -159,7 +162,7 @@ export function DinerOrderTracker({
         setLoading(false)
       }
     }
-  }, [sessionToken])
+  }, [sessionToken, onHeldOrdersChange])
 
   // Load once, then poll — a kitchen update that is missed on the socket is
   // still seen within a few seconds, and the popover is always close to true.
