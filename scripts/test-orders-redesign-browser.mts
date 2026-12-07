@@ -223,6 +223,19 @@ window.qrSync={
 let trackerReads=0, releaseTracker;
 window.dinerFixture={reads:()=>trackerReads, release:()=>releaseTracker?.()};
 export async function edgeFetch(path, options){
+  const dinerToken = options?.headers?.['x-session-token'];
+  if (path === '/api/bill/check?format=document') {
+    if (dinerToken !== 'qr-tracker-fixture' && dinerToken !== 'second-review-fixture') return Response.json({}, {status:403});
+    const invoiceNumber = dinerToken === 'qr-tracker-fixture' ? 'FINAL-DINER-ONE' : 'FINAL-DINER-TWO';
+    return Response.json({restaurant:{name:'Recovery Cafe'},invoiceNumber,billNumber:invoiceNumber,paymentStatus:'PAID',grandTotal:100,subtotal:100,taxBreakup:{totalTax:0},items:[],terms:[]});
+  }
+  if (path === '/api/reviews' && options?.method === 'POST') {
+    const token = JSON.parse(options.body).tableSessionToken;
+    const key = 'fixture-review-count:'+token;
+    const count = Number(localStorage.getItem(key) || 0);
+    localStorage.setItem(key, String(count+1));
+    return Response.json({}, {status:count ? 409 : 201});
+  }
   if (path.startsWith('/api/table-session/validate?')) {
     const mode = localStorage.getItem('fixture-menu-mode');
     const token = options?.headers?.['x-session-token'];
@@ -425,7 +438,7 @@ try {
     await cdp('Page.navigate', { url: `http://127.0.0.1:${addr.port}/` })
     await wait(async () => {
       if (browserErrors.length) throw new Error(browserErrors.join('\n'))
-      return js(`document.querySelectorAll('[data-session-card]').length===4 && document.body.innerText.includes('Refund Completed')`)
+      return js(`document.querySelectorAll('[data-session-card]').length===4 && document.body?.innerText.includes('Refund Completed')`)
     })
     assert.match(await text('active', '[aria-label="Bill totals"]'), /^Total\s+₹1,123\.50\s+Due\s+₹1,123\.50\s+(?:Payment status\s+)?Due$/)
     assert.match(await text('paid', '[aria-label="Bill totals"]'), /Paid\s+₹1,123\.50/)
@@ -461,33 +474,71 @@ try {
   if (qrMetadata) {
     const scan = `http://127.0.0.1:${addr.port}/?view=public-menu&table=fixture-qr`
     await cdp('Page.navigate', { url:scan })
-    await wait(() => js(`document.body.innerText.includes('Recovery Cafe')`))
+    await wait(() => js(`document.body?.innerText.includes('Recovery Cafe')`))
     console.log('QR fixture: public menu loaded')
     await js(`localStorage.setItem('restro_session:fixture:table',JSON.stringify({sessionId:'qr-session',sessionToken:'qr-tracker-fixture'}));localStorage.setItem('fixture-menu-mode','offline')`)
     await cdp('Page.reload')
-    await wait(() => js(`document.body.innerText.includes('Fixture network unavailable')`))
+    await wait(() => js(`document.body?.innerText.includes('Fixture network unavailable')`))
     console.log('QR fixture: failed refresh reached error view')
     assert.ok(await js(`localStorage.getItem('restro_session:fixture:table')`))
     await js(`localStorage.setItem('fixture-menu-mode','unavailable')`)
     await click(textTarget('button','Try again'))
-    await wait(() => js(`document.body.innerText.includes('Fixture service unavailable')`))
+    await wait(() => js(`document.body?.innerText.includes('Fixture service unavailable')`))
     console.log('QR fixture: 503 reached error view')
     assert.ok(await js(`localStorage.getItem('restro_session:fixture:table')`))
     await js(`localStorage.removeItem('fixture-menu-mode')`)
+    await js(`localStorage.setItem('the-salad-cart-session-qr-tracker-fixture',JSON.stringify([{menuItemId:'fixture-item',name:'Previous diner draft',quantity:1,price:100}]))`)
     await click(textTarget('button','Try again'))
-    await wait(() => js(`document.body.innerText.includes('Recovery Cafe')`))
+    await wait(() => js(`document.body?.innerText.includes('Recovery Cafe')`))
+    await wait(() => js(`Boolean(document.querySelector('button[aria-label="Open cart"]'))`))
+    await cdp('Page.navigate', { url:'about:blank' })
+    await wait(() => js(`location.href === 'about:blank'`))
+    await cdp('Page.navigate', { url:scan })
+    await wait(() => js(`document.body?.innerText.includes('Recovery Cafe') && Boolean(document.querySelector('button[aria-label="Open cart"]'))`))
+    assert.equal(await js(`JSON.parse(localStorage.getItem('restro_session:fixture:table')).sessionId`), 'qr-session')
     console.log('QR fixture: live session resumed')
     await js(`new BroadcastChannel('the_salad_orders_sync').postMessage({type:'SESSION_ENDED',tableId:'table',sessionId:'other-session'})`)
     await js(`localStorage.setItem('fixture-menu-mode','paid');window.dispatchEvent(new Event('online'))`)
-    await wait(() => js(`document.body.innerText.includes('View Bill') && location.search.includes('review=qr-session')`))
+    await wait(() => js(`document.body?.innerText.includes('View Bill') && location.search.includes('review=qr-session')`))
     assert.equal(await js(`localStorage.getItem('restro_session:fixture:table')`), null)
+    await js(`localStorage.setItem('fixture-menu-mode','unavailable')`)
     await cdp('Page.reload')
-    await wait(() => js(`document.body.innerText.includes('View Bill')`))
+    await wait(() => js(`document.body?.innerText.includes('Could not load the details for this visit.')`))
+    assert.equal(await js(`Boolean(document.querySelector('button[aria-label="Open cart"]'))`), false)
+    await js(`localStorage.setItem('fixture-menu-mode','paid')`)
+    await click(textTarget('button','Try again'))
+    await wait(() => js(`document.body?.innerText.includes('View Bill')`))
+    const reviewUrl = await js('location.href')
+    await click(textTarget('button','Submit Review'))
+    await wait(() => js(`document.body?.innerText.includes('Review Submitted!')`))
+    await click(textTarget('button','View Bill'))
+    await inDialog('FINAL-DINER-ONE')
+    await closeDialog()
+    await cdp('Page.navigate', { url:'about:blank' })
+    await wait(() => js(`location.href === 'about:blank'`))
+    await cdp('Page.navigate', { url:reviewUrl })
+    await wait(() => js(`document.body?.innerText.includes('Review Submitted!')`))
+    assert.equal(await js(`localStorage.getItem('fixture-review-count:qr-tracker-fixture')`), '1')
+    await click(textTarget('button','View Bill'))
+    await inDialog('FINAL-DINER-ONE')
+    await closeDialog()
+    const secondReviewUrl = reviewUrl.replace('review=qr-session','review=second-review')
+    await js(`localStorage.setItem('restro_ended_review:second-review',JSON.stringify({sessionId:'second-review',token:'second-review-fixture',tenantId:'fixture',tableId:'table'}))`)
+    await cdp('Page.navigate', { url:secondReviewUrl })
+    await wait(() => js(`Boolean(${textTarget('button','Skip Review')})`))
+    await click(textTarget('button','Skip Review'))
+    await cdp('Page.reload')
+    await wait(() => js(`Boolean(${textTarget('button','View Bill')}) && !(${textTarget('button','Submit Review')})`))
+    await click(textTarget('button','View Bill'))
+    await inDialog('FINAL-DINER-TWO')
+    assert.equal(await js(`localStorage.getItem('fixture-review-count:second-review-fixture')`), null)
+    await closeDialog()
     await cdp('Page.navigate', { url:scan })
-    await wait(() => js(`document.body.innerText.includes('Recovery Cafe') && !location.search.includes('review=')`))
+    await wait(() => js(`document.body?.innerText.includes('Recovery Cafe') && !location.search.includes('review=')`))
     assert.equal(await js(`localStorage.getItem('restro_session:fixture:table')`), null)
+    assert.equal(await js(`Boolean(document.querySelector('button[aria-label="Open cart"]'))`), false)
     await js(`localStorage.removeItem('fixture-menu-mode')`)
-    console.log('PASS QR recovery: network/503 preserve the credential, paid review survives refresh, and a fresh scan browses without the old credential')
+    console.log('PASS QR recovery: retry, reopened final invoice, one-time review and dismissal, independent invoices, and empty cart on fresh scan')
     await cdp('Page.navigate', { url:`http://127.0.0.1:${addr.port}/?manual-accept` })
     await wait(() => js(`window.qrSync?.counts.delta >= 1 && Boolean(document.querySelector('[data-order-row="pos"]'))`))
     assert.equal(await js(`Boolean(document.querySelector('[data-order-row="qr-first"]'))`), false)
@@ -892,7 +943,7 @@ try {
   assert.deepEqual(await openMenu(), [['View Order Details',false],['View Bill',true],['Print Receipt',true]])
   await cdp('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false })
   await cdp('Page.navigate', { url: `http://127.0.0.1:${addr.port}/?desktop` })
-  await wait(() => js(`document.querySelectorAll('[data-session-card]').length===4 && document.body.innerText.includes('Refund Completed')`))
+  await wait(() => js(`document.querySelectorAll('[data-session-card]').length===4 && document.body?.innerText.includes('Refund Completed')`))
   assert.equal(await js('document.documentElement.scrollWidth <= innerWidth'), true)
   assert.deepEqual(await openMenu('refunded'), [['View Order Details',false],['View Bill',false],['Print Receipt',false],['Refund Full Invoice',true]])
   for (const type of ['keyDown', 'keyUp']) await cdp('Input.dispatchKeyEvent', { type, key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
