@@ -1,7 +1,7 @@
 'use client'
 
 import { useRef, useState, type ReactNode } from 'react'
-import { ClipboardList, ReceiptText, RotateCcw, Trash2 } from 'lucide-react'
+import { Check, ClipboardList, ReceiptText, RotateCcw, Trash2 } from 'lucide-react'
 import type { Order } from '@/components/app/data-context'
 import { StatusBadge } from '@/components/shared/badges'
 import { CANCEL_PRESETS } from '@/components/shared/order-detail-drawer'
@@ -96,11 +96,12 @@ export function SessionCancelDialog({ info, eligible, close, confirm }: {
     <p className={banner}>Only selected orders will be removed from the active check. Each cancellation is confirmed separately.</p>
     {(eligible.length > 1 || (eligible.length === 1 && !selected.length)) && <fieldset className="space-y-2 text-sm" disabled={busy}>
       <legend className="mb-1 font-medium">Orders to cancel</legend>
-      {eligible.map(o => <label key={o.id} className="flex items-center gap-2">
-        <input type="checkbox" checked={targets.includes(o.id)} onChange={e => {
+      {eligible.map(o => <label key={o.id} className={cn('relative flex min-h-11 cursor-pointer items-center justify-between gap-3 rounded-lg border px-3 py-2 has-focus-visible:ring-2 has-focus-visible:ring-ring has-disabled:cursor-not-allowed', targets.includes(o.id) ? 'border-primary bg-primary/10 font-semibold' : 'hover:bg-muted')}>
+        <input type="checkbox" className="sr-only" checked={targets.includes(o.id)} onChange={e => {
           const checked = e.target.checked
           setTargets(prev => checked ? [...prev, o.id] : prev.filter(id => id !== o.id))
-        }} />Order #{o.orderNumber} · {cash(info.symbol, o.total)}
+        }} /><span>Order #{o.orderNumber} · {cash(info.symbol, o.total)}</span>
+        <span className="grid size-5 shrink-0 place-items-center rounded-full border" aria-hidden>{targets.includes(o.id) && <Check className="size-4" />}</span>
       </label>)}
     </fieldset>}
     {order && <><Ticket order={order} info={info} showSubtotal={false} /><dl className="rounded-xl bg-primary/8 text-sm"><Fact label="Order Total (to be cancelled)">{cash(info.symbol, order.total)}</Fact></dl></>}
@@ -170,7 +171,7 @@ export function SessionRefundDialog({ info, restaurant, issued, sessionId, close
       setError(`${err instanceof Error ? err.message : 'The result is uncertain.'} Do not return the money again. Retry this same attempt or reconcile the original payment record.`)
     } finally { lock.current = false; setBusy(false) }
   }
-  return <SessionDialog title={ownerRecovery ? 'Reconcile Refund' : 'Issue Refund'} caption={`${restaurant} · ${info.title}`} icon={RotateCcw} close={close} blocked={busy}>
+  return <SessionDialog title={ownerRecovery ? 'Reconcile Refund' : 'Refund Full Invoice'} caption={`${restaurant} · ${info.title}`} icon={RotateCcw} close={close} blocked={busy}>
     <p className={banner}><strong>Full refund only</strong><br />{phase === 'reserve' ? 'Reserve this refund before returning the money. Saladcode does not transfer funds.' : 'Confirm only after the full amount has actually been returned. Do not refund the customer a second time.'}</p>
     <dl className="rounded-xl border text-sm"><Fact label="Original Bill">{issued.invoiceNumber}</Fact><Fact label="Paid at">{when(payment.createdAt, info.timeZone)}</Fact><Fact label="Payment Method">{payment.method === 'CASH' ? 'Cash' : payment.method === 'CARD' ? 'Card' : payment.method}</Fact></dl>
     {info.orders.filter(o => !['CANCELLED', 'REJECTED'].includes(o.status)).map(order => <Ticket key={order.id} order={order} info={info} />)}

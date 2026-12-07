@@ -55,6 +55,10 @@ if (batchCancel) {
 const listeners=new Set();
 const subscribe=listener=>{listeners.add(listener);return ()=>listeners.delete(listener);};
 const getRows=()=>rows;
+window.addMixedRefundTicket=()=>{
+  rows=[...rows,{...orders[1],id:'cancelled-sibling',orderNumber:825,status:'CANCELLED',paymentStatus:'UNPAID',items:[{...orders[1].items[0],status:'CANCELLED'}]}];
+  listeners.forEach(listener=>listener());
+};
 const updateCheck=(id,patch)=>{
   Object.assign(checks[id],patch); rows=[...rows]; listeners.forEach(listener=>listener());
 };
@@ -642,8 +646,10 @@ try {
     await openMenu()
     await click(textTarget('[role=menuitem]', 'Cancel Order'))
     await inDialog('Orders to cancel')
-    const choice = (i: number) => `document.querySelectorAll('[role=dialog] input[type=checkbox]')[${i}]`
+    const choice = (i: number) => `document.querySelectorAll('[role=dialog] input[type=checkbox]')[${i}]?.closest('label')`
     assert.equal(await js(`document.querySelectorAll('[role=dialog] input[type=checkbox]').length`), 2)
+    const touchSize = await js(`[${choice(0)}.offsetWidth, ${choice(0)}.offsetHeight]`)
+    assert.ok(touchSize.every((size: number) => size >= 44), `Cancellation row touch target: ${touchSize.join('×')}`)
     await click(choice(0))
     await click(choice(1))
     await click(`document.querySelector('[role=dialog] button[aria-pressed="false"]')`)
@@ -654,7 +660,7 @@ try {
     await cdp('Page.reload')
     await openMenu()
     await click(textTarget('[role=menuitem]', 'Cancel Order'))
-    const selectOrder = (number: number) => `Array.from(document.querySelectorAll('[role=dialog] label')).find(x=>x.textContent.includes('Order #${number}'))?.querySelector('input')`
+    const selectOrder = (number: number) => `Array.from(document.querySelectorAll('[role=dialog] label')).find(x=>x.textContent.includes('Order #${number}') && x.querySelector('input[type=checkbox]'))`
     await click(selectOrder(746))
     await js('window.serveCancellationTicket()')
     await wait(() => js(`!${selectOrder(746)}`))
@@ -747,7 +753,7 @@ try {
     await wait(() => js(`${pay} && !${pay}.disabled`))
     assert.equal(await text('active','h3'), 'Table 4 · Diner 1')
     assert.equal(await text('paid','h3'), 'Table 4 · Diner 2')
-    assert.deepEqual(await openMenu(), [['View Order Details',false],['Add Items',false],['View Bill',false],['Print Receipt',true],['Issue Refund',true]])
+    assert.deepEqual(await openMenu(), [['View Order Details',false],['Add Items',false],['View Bill',false],['Print Receipt',true],['Refund Full Invoice',true]])
     await click(textTarget('[role=menuitem]', 'View Order Details'))
     await inDialog('₹1,100.00')
     await click(textTarget('[role=dialog] button','Go to Payment'))
@@ -835,7 +841,7 @@ try {
     assert.equal(await js(`Boolean(${button('Start Preparing')})`), false)
     console.log('PASS inline order flow, same-order-only writes, permissions, duplicate taps, failure, conflict readback, out-of-order confirmation, KOT refresh, counts and details')
   } else {
-  assert.deepEqual(await openMenu(), [['View Order Details',false],['Add Items',false],['View Bill',true],['Print Receipt',true],['Cancel Order',false],['Issue Refund',true]])
+  assert.deepEqual(await openMenu(), [['View Order Details',false],['Add Items',false],['View Bill',true],['Print Receipt',true],['Cancel Order',false],['Refund Full Invoice',true]])
   await click(textTarget('[role=menuitem]', 'View Order Details'))
   await inDialog('Billing Summary')
   assert.equal(await js(`Array.from(document.querySelectorAll('[role=dialog] button')).every(b=>b.innerText.trim()==='Close')`), true)
@@ -843,6 +849,17 @@ try {
   await openMenu()
   await click(textTarget('[role=menuitem]', 'Add Items'))
   await inDialog('Additional Subtotal')
+  for (const width of [375, 820, 1280]) {
+    await cdp('Emulation.setDeviceMetricsOverride', {width,height:812,deviceScaleFactor:1,mobile:width < 768})
+    await wait(() => js(`(() => {
+      if (innerWidth !== ${width}) return false;
+      const dialog=document.querySelector('[role=dialog]');
+      const menu=dialog.querySelector('input[placeholder^="Search dishes"]').getBoundingClientRect();
+      const cart=[...dialog.querySelectorAll('h4')].find(h=>h.textContent==='New Items').getBoundingClientRect();
+      return dialog.scrollWidth <= dialog.clientWidth + 1 && (${width} < 768 ? cart.top > menu.bottom : cart.left >= menu.right && Math.abs(cart.top-menu.top) < 32);
+    })()`))
+  }
+  await cdp('Emulation.setDeviceMetricsOverride', {width:375,height:812,deviceScaleFactor:1,mobile:true})
   // Seed one cart line through the existing menu control. The following native
   // click still verifies that the confirmation control is reachable on mobile.
   await js(`document.querySelector('[role=dialog] button[aria-label="Add Ice Cream to cart"]').click()`)
@@ -861,13 +878,13 @@ try {
   await click(`document.querySelector('[role=dialog] button[aria-pressed="false"]')`)
   await click(textTarget('[role=dialog] button', 'Confirm Cancellation'))
   await wait(() => js(`window.fixtureRequests.some(r=>r.path==='/api/orders/active/cancel') && !document.querySelector('[role=dialog]')`))
-  assert.deepEqual(await openMenu('paid'), [['View Order Details',false],['View Bill',false],['Print Receipt',false],['Issue Refund',false]])
+  assert.deepEqual(await openMenu('paid'), [['View Order Details',false],['View Bill',false],['Print Receipt',false],['Refund Full Invoice',false]])
   await click(textTarget('[role=menuitem]', 'Print Receipt'))
   await wait(() => js(`document.querySelector('iframe[title="Thermal receipt preview"]')?.srcdoc.includes('INV-747')`))
   assert.equal(await js(`document.querySelector('iframe').srcdoc.includes('FIXTURE-FSSAI') && document.querySelector('iframe').srcdoc.includes('restrofi.in')`), true)
   await closeDialog()
   await openMenu('paid')
-  await click(textTarget('[role=menuitem]', 'Issue Refund'))
+  await click(textTarget('[role=menuitem]', 'Refund Full Invoice'))
   await inDialog('Full refundable amount')
   await js(`sessionStorage.setItem('drop-refund-reserve','1')`)
   await click(`document.querySelector('[role=dialog] textarea')`)
@@ -883,7 +900,7 @@ try {
   await cdp('Page.navigate', { url: `http://127.0.0.1:${addr.port}/?other-operator` })
   await wait(() => js(`Boolean(document.querySelector('[data-session-card="paid-session"] button[aria-label="More session actions"]'))`))
   const otherMenu = await openMenu('paid')
-  assert.deepEqual(otherMenu.at(-1), ['Issue Refund', true])
+  assert.deepEqual(otherMenu.at(-1), ['Refund Full Invoice', true])
   await cdp('Page.navigate', { url: `http://127.0.0.1:${addr.port}/?resumed` })
   await wait(() => js(`Boolean(document.querySelector('[data-session-card="paid-session"] button[aria-label="More session actions"]'))`))
   await wait(async () => {
@@ -928,7 +945,13 @@ try {
   await cdp('Page.navigate', { url: `http://127.0.0.1:${addr.port}/?desktop` })
   await wait(() => js(`document.querySelectorAll('[data-session-card]').length===4 && document.body?.innerText.includes('Refund Completed')`))
   assert.equal(await js('document.documentElement.scrollWidth <= innerWidth'), true)
-  assert.deepEqual(await openMenu('refunded'), [['View Order Details',false],['View Bill',false],['Print Receipt',false],['Issue Refund',true]])
+  assert.deepEqual(await openMenu('refunded'), [['View Order Details',false],['View Bill',false],['Print Receipt',false],['Refund Full Invoice',true]])
+  for (const type of ['keyDown', 'keyUp']) await cdp('Input.dispatchKeyEvent', { type, key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
+  await wait(() => js(`!document.querySelector('[role=menu]')`))
+  await js('window.addMixedRefundTicket()')
+  await openMenu('paid')
+  assert.equal(await js(`${textTarget('[role=menuitem]', 'No verified refund for cancelled items')}?.hasAttribute('data-disabled')`), true)
+  assert.equal(await js(`Boolean(${textTarget('[role=menuitem]', 'Refund Full Invoice')})`), false)
   console.log('PASS Chromium 375px and 1280px: four states, permission and menu gates, read-only details, named Add Items and cancellation, invoice receipt preview, confirmed refund, no page overflow')
   }
   }

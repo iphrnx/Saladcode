@@ -993,6 +993,11 @@ async function refund(req: Request): Promise<Response> {
   if (!g.ok) return g.response;
 
   const b = await req.json().catch(() => ({} as any));
+  // Check payments are not allocated to orders or item lines. Never treat an
+  // order-scoped request as a request to reverse or refund the entire check.
+  if (b && typeof b === "object" && ["orderId", "orderIds", "itemId", "itemIds", "items"].some(key => key in b)) {
+    return json(req, { error: "No verified payment allocation is available for an order or item refund.", code: "REFUND_ALLOCATION_UNAVAILABLE" }, 409);
+  }
   if (b?.step === "reconcile") {
     if (g.session.kind !== "owner" || g.session.roleName !== "Owner") return json(req, { error: "Owner access is required." }, 403);
     if (!isUuid(b.checkId) || !isUuid(b.sessionId) || b.moneyReturned !== true || b.operatorUnavailable !== true ||
