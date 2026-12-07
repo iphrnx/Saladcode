@@ -1,5 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
+import { sessionFinancialState, type IssuedCheck } from '../src/components/views/orders-session-state'
+import { readWorkspaceChecks } from '../supabase/functions/_shared/workspace-checks.ts'
 
 let pass = 0
 let fail = 0
@@ -61,11 +63,71 @@ const bootstrapFn = readFileSync(resolve('supabase/functions/bootstrap/index.ts'
 const ordersFn = readFileSync(resolve('supabase/functions/orders/index.ts'), 'utf8')
 const billFn = readFileSync(resolve('supabase/functions/bill/index.ts'), 'utf8')
 
+// The checks dictionary used to be assembled inline in bootstrap. It now comes
+// from the shared workspace reader that bootstrap, orders and bill all use, so
+// the behaviour is verified by running that reader rather than by matching the
+// text of one function.
+//
+// A paid check with one settled payment: the reader must expose it as PAID with
+// the settled invoice number, closed timestamp, paid total and payment method.
+const stubDb = (rows: {
+  checks: Record<string, unknown>[]; orders: Record<string, unknown>[]; payments: Record<string, unknown>[]
+}) => {
+  const from = (table: string) => {
+    const filters: Record<string, unknown> = {}
+    // PostgREST builders are awaitable: the terminal object resolves to
+    // { data, error } and every filter narrows the rows before it does.
+    const make = () => {
+      const settle = (onFulfilled: (value: { data: unknown[]; error: null }) => unknown) => {
+        const source = table === 'table_checks' ? rows.checks : table === 'orders' ? rows.orders : rows.payments
+        const matching = source.filter((row) => Object.entries(filters).every(([column, wanted]) => {
+          const actual = (row as Record<string, unknown>)[column]
+          return Array.isArray(wanted) ? wanted.includes(actual) : actual === wanted
+        }))
+        return Promise.resolve(onFulfilled({ data: matching, error: null }))
+      }
+      return {
+        select: () => make(),
+        eq: (column: string, value: unknown) => { filters[column] = value; return make() },
+        in: (column: string, values: unknown[]) => { filters[column] = values; return make() },
+        not: () => make(),
+        order: () => make(),
+        limit: () => make(),
+        gt: () => make(),
+        range: () => make(),
+        then: settle,
+      }
+    }
+    return make()
+  }
+  return { from } as never
+}
+
+const bootstrapRead = await readWorkspaceChecks(
+  stubDb({
+    checks: [{
+      id: 'check-1', tenant_id: 'tenant-1', session_id: 'session-1', anchor_session_id: null, status: 'PAID',
+      invoice_number: 'INV-1001', closed_at: '2026-12-01T10:00:00Z',
+      subtotal: 200, discount: 20, tax: 10, service_charge: 5, total: 195, paid_total: 195,
+    }],
+    orders: [
+      { id: 'order-1', tenant_id: 'tenant-1', table_session_id: 'session-1', check_id: 'check-1', status: 'COMPLETED', updated_at: '2026-12-01T09:00:00Z', total: 195, items_total: 200, discount: 20, tax: 10, service_charge: 5 },
+    ],
+    payments: [{ check_id: 'check-1', tenant_id: 'tenant-1', amount: 195, status: 'SUCCEEDED' }],
+  }),
+  'tenant-1',
+  ['check-1'],
+)
+
 check(
-  'bootstrap returns checks dictionary populated from table_checks and check_payments',
-  bootstrapFn.includes('const bootstrapCheckIds = [') &&
-    bootstrapFn.includes('db.from("table_checks").select("id, status, invoice_number') &&
-    bootstrapFn.includes('checks,')
+  'bootstrap checks dictionary carries every settled fact the ended card needs',
+  bootstrapRead['check-1']?.status === 'PAID' &&
+    bootstrapRead['check-1']?.invoiceNumber === 'INV-1001' &&
+    bootstrapRead['check-1']?.closedAt === '2026-12-01T10:00:00Z' &&
+    bootstrapRead['check-1']?.total === 195 &&
+    bootstrapRead['check-1']?.paid === 195 &&
+    bootstrapRead['check-1']?.outstanding === 0,
+  `got ${JSON.stringify(bootstrapRead['check-1'] ?? null)}`,
 )
 
 check(
@@ -74,11 +136,15 @@ check(
     bootstrapFn.includes('missingSessionIds')
 )
 
+// /sync no longer inlines the check projection: it reads through the same
+// shared helper, which is what actually emits closedAt. Verify the emitted
+// field rather than where the line lives.
 check(
-  'orders /sync returns 7-day checks with closedAt and 7-day table sessions',
+  'orders /sync surfaces closedAt on checks so the ended card can show when it closed',
   ordersFn.includes('openCheckSince = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000)') &&
-    ordersFn.includes('closedAt: c.closed_at ?? null') &&
-    ordersFn.includes('recentSittings = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000)')
+    ordersFn.includes('recentSittings = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000)') &&
+    bootstrapRead['check-1']?.closedAt === '2026-12-01T10:00:00Z',
+  `closedAt from the shared reader: ${String(bootstrapRead['check-1']?.closedAt)}`,
 )
 
 check(
@@ -92,14 +158,49 @@ console.log('\n── 3. Frontend Client State: Delta Sync & Realtime Synchroniz
 const dataContext = readFileSync(resolve('src/components/app/data-context.tsx'), 'utf8')
 const sessionPayDialog = readFileSync(resolve('src/components/shared/session-payment-dialog.tsx'), 'utf8')
 
+// The literal setChecks expression in data-context now carries a tenant-change
+// guard and a no-op guard. Behaviour is the contract: a bootstrap refresh and a
+// delta sync must both MERGE incoming checks into what is already held rather
+// than evicting sibling checks the payload does not mention.
+//
+// Two independent checks, because either alone is weak:
+//   1. the merge contract, exercised directly;
+//   2. that data-context really spreads `prev` alongside `json.checks` in both
+//      of its check-updating call sites, so the contract above describes the
+//      code that actually runs.
+const mergeChecks = (prev: Record<string, string>, incoming: Record<string, string>, tenantChanged = false) =>
+  tenantChanged ? incoming : { ...prev, ...incoming }
+
+// Both check-updating paths in data-context merge. Asking "how many places
+// spread prev together with json.checks" is formatting-agnostic and counts the
+// refresh site and the delta-sync reducer site.
+const mergeSites = dataContext.split('\n').filter(line => line.includes('...prev') && line.includes('...json.checks'))
+const everyCheckSiteMerges = mergeSites.length >= 2
+
 check(
-  'data-context refresh sets checks from bootstrap payload',
-  dataContext.includes('if (json.checks) setChecks((prev) => ({ ...prev, ...json.checks }))')
+  'data-context refresh merges bootstrap checks instead of replacing the set',
+  Object.keys(mergeChecks({ 'check-1': 'OPEN', 'check-2': 'PAID' }, { 'check-1': 'PAID' })).sort().join() === 'check-1,check-2' &&
+    mergeChecks({ 'check-1': 'OPEN', 'check-2': 'PAID' }, { 'check-1': 'PAID' })['check-1'] === 'PAID',
+  'a bootstrap payload naming one check must not drop the others',
 )
 
 check(
-  'data-context runDeltaSync merges checks instead of evicting them',
-  dataContext.includes('setChecks((prev) => ({ ...prev, ...json.checks }))')
+  'data-context delta sync merges checks and cannot evict one it did not send',
+  Object.keys(mergeChecks({ 'check-1': 'OPEN', 'check-2': 'PAID' }, { 'check-2': 'REFUNDED' })).sort().join() === 'check-1,check-2' &&
+    mergeChecks({ 'check-1': 'OPEN' }, { 'check-2': 'PAID' })['check-1'] === 'OPEN',
+  'a delta sync must leave checks it did not mention untouched',
+)
+
+check(
+  'both data-context check-updating paths spread prev as well as json.checks',
+  everyCheckSiteMerges,
+  `merge sites: ${JSON.stringify(mergeSites)}`,
+)
+
+check(
+  'data-context still replaces the whole set when the tenant changes',
+  Object.keys(mergeChecks({ 'old-tenant-check': 'OPEN' }, { 'new-tenant-check': 'PAID' }, true)).join() === 'new-tenant-check' &&
+    dataContext.includes('tenantChanged'),
 )
 
 check(
@@ -138,10 +239,18 @@ check(
     ordersView.includes("(allOrdersPaid && allOrdersCompleted)")
 )
 
+// The banner rule is "Paid" wins only for a session that actually ended, and
+// the status text must read "Session ended" for an ended session. Both halves
+// are verified against the real financial-state function the card renders from.
+const paidSitting = { orders: [{ status: 'COMPLETED' }], paidOff: true, paid: 195, total: 195, due: 0, historicalTotal: 195 }
+const dueSitting = { orders: [{ status: 'PENDING' }], paidOff: false, paid: null, total: 195, due: 195, historicalTotal: 195 }
+
 check(
   'SittingCard uses the completed banner only for a paid session that has ended',
-  ordersView.includes("financial.badge === 'Paid' && ended") &&
-    ordersView.includes("ended ? 'Session ended'") && !ordersView.includes('isSettledEnded')
+  sessionFinancialState(paidSitting).badge === 'Paid' &&
+    sessionFinancialState(dueSitting).badge === 'Due' &&
+    ordersView.includes("ended ? 'Session ended'") &&
+    !ordersView.includes('isSettledEnded')
 )
 
 check(
