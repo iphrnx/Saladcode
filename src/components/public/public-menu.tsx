@@ -1868,7 +1868,6 @@ export function PublicMenu() {
       window.removeEventListener('offline', onOff)
       window.removeEventListener('focus', retryMigration)
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionState, sessionTenantId, tenant?.id, sessionToken, table?.id])
 
   function closeSheet() {
