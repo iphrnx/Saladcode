@@ -44,11 +44,11 @@ begin
   -- 3. System Roles
   insert into public.roles (id, tenant_id, name, description, permissions, is_system, color)
   values
-    (v_role_owner, v_tenant_id, 'Owner', 'Full platform access and management', '["dashboard.view","orders.view","orders.manage","kitchen.view","kitchen.manage","tables.view","tables.manage","menu.view","menu.manage","billing.view","billing.manage","staff.view","staff.manage","roles.view","roles.manage","analytics.view","settings.view","settings.manage","security.view","security.manage"]', true, '#ea580c'),
-    (v_role_mgr, v_tenant_id, 'Manager', 'Day-to-day operations and staff oversight', '["dashboard.view","orders.view","orders.manage","kitchen.view","kitchen.manage","tables.view","tables.manage","menu.view","billing.view","staff.view","analytics.view","settings.view"]', true, '#3b82f6'),
-    (v_role_cashier, v_tenant_id, 'Cashier', 'POS billing and settlement', '["orders.view","orders.manage","tables.view","billing.view","billing.manage"]', true, '#10b981'),
-    (v_role_kitchen, v_tenant_id, 'Kitchen', 'Kitchen display and order prep', '["kitchen.view","kitchen.manage"]', true, '#8b5cf6'),
-    (v_role_waiter, v_tenant_id, 'Waiter', 'Order taking and table service', '["orders.view","orders.manage","tables.view"]', true, '#f59e0b')
+    (v_role_owner, v_tenant_id, 'Owner', 'Full platform access and management', '["dashboard.view","orders.view","orders.create","orders.edit","orders.cancel","orders.complete","orders.prepare","orders.ready","orders.serve","orders.discount","payments.collect","payments.refund","menu.view","menu.manage","tables.view","tables.manage","promos.view","promos.manage","analytics.view","qr.manage","settings.view","settings.manage","security.view","security.manage","roles.view","roles.manage","staff.view","staff.manage"]', true, '#ea580c'),
+    (v_role_mgr, v_tenant_id, 'Manager', 'Day-to-day operations and staff oversight', '["dashboard.view","orders.view","orders.create","orders.edit","orders.cancel","orders.complete","orders.prepare","orders.ready","orders.serve","orders.discount","payments.collect","payments.refund","menu.view","menu.manage","tables.view","tables.manage","promos.view","promos.manage","analytics.view","qr.manage","staff.view","staff.manage"]', true, '#3b82f6'),
+    (v_role_cashier, v_tenant_id, 'Cashier', 'POS billing and settlement', '["dashboard.view","orders.view","orders.create","orders.edit","orders.complete","orders.discount","payments.collect","tables.view"]', true, '#10b981'),
+    (v_role_kitchen, v_tenant_id, 'Kitchen', 'Kitchen display and order prep', '["dashboard.view","orders.view","orders.prepare","orders.ready"]', true, '#8b5cf6'),
+    (v_role_waiter, v_tenant_id, 'Waiter', 'Order taking and table service', '["dashboard.view","orders.view","orders.create","orders.edit","orders.serve","tables.view"]', true, '#f59e0b')
   on conflict (tenant_id, name) do nothing;
 
   -- 4. Staff members (PIN: 1234)
@@ -56,10 +56,10 @@ begin
   insert into public.staff (
     tenant_id, location_id, role_id, name, employee_id, pin_hash, pin_salt, active
   ) values
-    (v_tenant_id, v_loc_id, v_role_mgr, 'Aarav Mehta', 'EMP001', '7a5e8c1b3d6f4a2e8c1b3d6f4a2e8c1b3d6f4a2e8c1b3d6f4a2e8c1b3d6f4a2e8c1b3d6f4a2e8c1b3d6f4a2e8c1b3d6f4a2e8c1b3d6f4a2e8c1b3d6f4a2e8c1b', '0123456789abcdef0123456789abcdef', true),
-    (v_tenant_id, v_loc_id, v_role_cashier, 'Rohan Sharma', 'EMP002', '7a5e8c1b3d6f4a2e8c1b3d6f4a2e8c1b3d6f4a2e8c1b3d6f4a2e8c1b3d6f4a2e8c1b3d6f4a2e8c1b3d6f4a2e8c1b3d6f4a2e8c1b3d6f4a2e8c1b3d6f4a2e8c1b', '0123456789abcdef0123456789abcdef', true),
-    (v_tenant_id, v_loc_id, v_role_kitchen, 'Chef Vikram', 'EMP003', '7a5e8c1b3d6f4a2e8c1b3d6f4a2e8c1b3d6f4a2e8c1b3d6f4a2e8c1b3d6f4a2e8c1b3d6f4a2e8c1b3d6f4a2e8c1b3d6f4a2e8c1b3d6f4a2e8c1b3d6f4a2e8c1b', '0123456789abcdef0123456789abcdef', true),
-    (v_tenant_id, v_loc_id, v_role_waiter, 'Pooja Nair', 'EMP004', '7a5e8c1b3d6f4a2e8c1b3d6f4a2e8c1b3d6f4a2e8c1b3d6f4a2e8c1b3d6f4a2e8c1b3d6f4a2e8c1b3d6f4a2e8c1b3d6f4a2e8c1b3d6f4a2e8c1b3d6f4a2e8c1b', '0123456789abcdef0123456789abcdef', true)
+    (v_tenant_id, v_loc_id, v_role_mgr, 'Aarav Mehta', 'EMP001', 'd0caf5e9d4e56daa5b37a77f8f8379c934032d6f50cacd5fd8ad8d32f6aff2c87a8ef1f5ae092f3a044ff09853d642e92791797b903e76a6b9e3cd0699b7fbdf', '0123456789abcdef0123456789abcdef', true),
+    (v_tenant_id, v_loc_id, v_role_cashier, 'Rohan Sharma', 'EMP002', 'd0caf5e9d4e56daa5b37a77f8f8379c934032d6f50cacd5fd8ad8d32f6aff2c87a8ef1f5ae092f3a044ff09853d642e92791797b903e76a6b9e3cd0699b7fbdf', '0123456789abcdef0123456789abcdef', true),
+    (v_tenant_id, v_loc_id, v_role_kitchen, 'Chef Vikram', 'EMP003', 'd0caf5e9d4e56daa5b37a77f8f8379c934032d6f50cacd5fd8ad8d32f6aff2c87a8ef1f5ae092f3a044ff09853d642e92791797b903e76a6b9e3cd0699b7fbdf', '0123456789abcdef0123456789abcdef', true),
+    (v_tenant_id, v_loc_id, v_role_waiter, 'Pooja Nair', 'EMP004', 'd0caf5e9d4e56daa5b37a77f8f8379c934032d6f50cacd5fd8ad8d32f6aff2c87a8ef1f5ae092f3a044ff09853d642e92791797b903e76a6b9e3cd0699b7fbdf', '0123456789abcdef0123456789abcdef', true)
   on conflict (tenant_id, employee_id) do nothing;
 
   -- 5. Tables (area labels belong directly to each table)
